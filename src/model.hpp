@@ -177,6 +177,7 @@ struct CardW {
 #if FNX_35B
     int* ssm_pack32 = nullptr;         // padded down-projection activation block -> live local block, -1 for zero
     int ssm_pack_cols = 0;             // padded down-projection input, not the live GDN result width
+    bool q35_rec_q8k = false;
 #endif
     int nv() const { return (int) vheads.size(); }
     int conv_ch() const { return (2 * nk + nv()) * HS; }

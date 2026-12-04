@@ -36,6 +36,8 @@ constexpr size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
 void quantize_q8_1(const float* x, void* q, int n, int rows, void* st);
 #if FNX_35B
 constexpr int Q35_MMQ_GROUP_BYTES = 40;
+constexpr int Q35_Q8K_BLOCK_BYTES = 292;
+void q35_recurrent_q8k(const DW&, const float* x, int live, void* packed, float* out, int rows, void* st);
 void q35_mmq_project(const DW&, const float* x, int live, const int* from, void* packed, float* out, int rows, void* st);
 void q35_mmq_ffn(const DW& gu, const DW& down, size_t gu_stride, size_t down_stride, const int* experts,
                   const float* x, void* packed, float* gu_out, float* part, int at, int rows, void* st);

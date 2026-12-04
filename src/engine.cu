@@ -177,6 +177,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->xq = dalloc<uint8_t>((size_t) P * q8_1_bytes(N));
 #if FNX_35B
         b->ssm_xq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(w.ssm_pack_cols));
+        if (w.q35_rec_q8k) {
+            b->q35_rec_out = dalloc<float>((size_t) MAXT * w.nv() * HS);
+            b->q35_rec_q8k = dalloc<uint8_t>((size_t) MAXT * (w.nv() * HS / 256) * Q35_Q8K_BLOCK_BYTES);
+        }
         b->q35_mmq_trunk = env_flag("FNX_Q35_TRUNK_MMQ");
         if (b->q35_mmq_trunk || env_flag("FNX_Q35_RECURRENT_MMQ")) {
             const int cols = std::max({N, w.ssm_pack_cols, b->q35_mmq_trunk ? TOPK * w.ff_pack_cols : 0});
@@ -951,7 +955,8 @@ void Engine::q35_gdn_input(int T, CardBuf& b, const LayerW& L) {
 }
 
 void Engine::q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L) {
-    if (b.q35_mmq) q35_mmq_project(L.ssm_out, b.q35_rec_out, w.nv() * HS, w.ssm_pack32, b.q35_mmq, b.bo_a, T, b.st);
+    if (b.q35_rec_q8k) q35_recurrent_q8k(L.ssm_out, b.q35_rec_out, w.nv() * HS, b.q35_rec_q8k, b.bo_a, T, b.st);
+    else if (b.q35_mmq) q35_mmq_project(L.ssm_out, b.q35_rec_out, w.nv() * HS, w.ssm_pack32, b.q35_mmq, b.bo_a, T, b.st);
     else dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
 }
 

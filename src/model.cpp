@@ -803,6 +803,14 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         throw std::runtime_error("35b: recurrent loader and card plan disagree");
     c.ssm_pack32 = up.put<int>(ssm_pack.data(), ssm_pack.size() * sizeof(int));
     c.ssm_pack_cols = q35_plan.recurrent_out.padded();
+    c.q35_rec_q8k = env_flag("FNX_Q35_REC_Q8K");
+    if (c.q35_rec_q8k) {
+        if (c.ssm_pack_cols != c.nv() * HS)
+            throw std::runtime_error("35b: Q8_K recurrence requires complete original blocks");
+        for (size_t i = 0; i < ssm_pack.size(); ++i)
+            if (ssm_pack[i] != int(i))
+                throw std::runtime_error("35b: Q8_K recurrence requires GGUF-ordered local channels");
+    }
     c.ff_pack_cols = q35_plan.expert_out.padded();
     c.ff_pack_at = q35_plan.expert_out.local_at.front();
     if (host_experts || !resident.empty() || store)
@@ -1352,6 +1360,10 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (!env_flag("FNX_35B_TRIAL") || how != Load::PLAIN)
         throw std::runtime_error("35b: use FNX_35B_TRIAL=1 for an isolated, plain accelerator trial");
     const auto& q35_split = q35_trunk_split();
+    if (env_flag("FNX_Q35_REC_Q8K") &&
+        (&q35_split != &q35::whole_k_blocks || env_flag("FNX_Q35_RECURRENT_MMQ") ||
+         env_flag("FNX_Q35_TRUNK_MMQ") || env_flag("FNX_Q35_PREFILL_MMQ")))
+        throw std::runtime_error("35b: Q8_K recurrence needs FNX_Q35_REC_WHOLE_K=1 and no MMQ diagnostic");
     for (int c = 0; c < NCARD; ++c) (void) q35::card_plan(q35_split, c);
     if (&q35_split != &q35::balanced)
         std::fprintf(stderr, "35b: complete recurrent K-block diagnostic layout (V heads 12/12/8)\n");

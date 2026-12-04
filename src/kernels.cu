@@ -2,6 +2,7 @@
 // (src/models/qwen4exp.cpp) operation by operation.
 #include "kernels.hpp"
 #include "env.hpp"
+#include "q35_quant.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -959,6 +960,95 @@ void quantize_q8_1(const float* x, void* q, int n, int rows, void* st) {
 }
 
 #if FNX_35B
+struct Q35Q8KBlock {
+    float scale;
+    int8_t codes[256];
+    int16_t sums[16];
+};
+static_assert(sizeof(Q35Q8KBlock) == Q35_Q8K_BLOCK_BYTES);
+
+__device__ q35::Q8KExtremum q35_q8k_max(q35::Q8KExtremum a) {
+    for (int step = 16; step; step /= 2)
+        a = q35::merge_q8k_extremum(a, {__shfl_xor_sync(0xffffffff, a.value, step),
+                                        __shfl_xor_sync(0xffffffff, a.column, step)});
+    return a;
+}
+
+__global__ void k_q35_q8k_pack(const float* x, Q35Q8KBlock* packed) {
+    const int j = threadIdx.x;
+    const float v = x[blockIdx.x * 256 + j];
+    const auto local = q35_q8k_max({v, j});
+    __shared__ q35::Q8KExtremum warps[8];
+    __shared__ float inv;
+    if (!(j % 32)) warps[j / 32] = local;
+    __syncthreads();
+    if (j < 32) {
+        const auto peak = q35_q8k_max(j < 8 ? warps[j] : q35::Q8KExtremum{0.f, 256});
+        if (j == 0) {
+            inv = peak.value == 0.f ? 0.f : __fdiv_rn(-127.f, peak.value);
+            packed[blockIdx.x].scale = inv == 0.f ? 0.f : __fdiv_rn(1.f, inv);
+        }
+    }
+    __syncthreads();
+    int q = inv == 0.f ? 0 : min(127, __float2int_rn(__fmul_rn(v, inv)));
+    auto& b = packed[blockIdx.x];
+    b.codes[j] = int8_t(q);
+    for (int step = 8; step; step /= 2) q += __shfl_xor_sync(0xffffffff, q, step, 16);
+    if (!(j % 16)) b.sums[j / 16] = int16_t(q);
+}
+
+// A subgroup combines the integer product and offset of one original Q4_K
+// block before applying its scales. The compact local order is GGUF order.
+__global__ void k_q35_q4k_q8k(const uint8_t* weights, const Q35Q8KBlock* act, float* out, int blocks, int cols) {
+    const int o = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (o >= cols) return;
+    const int lane = threadIdx.x % 32, owner = lane / 8, group = lane % 8;
+    const auto* w = weights + (size_t) o * blocks * 144;
+    const auto* x = act + (size_t) blockIdx.y * blocks;
+    float total = 0.f;
+    for (int b = owner; b < blocks; b += 4) {
+        const auto* p = w + b * 144;
+        const auto& a = x[b];
+        const auto* qw = reinterpret_cast<const unsigned*>(p + 16 + (group / 2) * 32);
+        const auto* qa = reinterpret_cast<const int*>(a.codes + group * 32);
+        int dot = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            dot = __dp4a(int((qw[i] >> (4 * (group % 2))) & 0x0f0f0f0fu), qa[i], dot);
+        const auto c = q35::q4_k_components(p, 32 * group);
+        int prod = c.scale * dot, offs = c.min * (int(a.sums[2 * group]) + int(a.sums[2 * group + 1]));
+        // The tail subgroup may have no block: keep the participation mask
+        // local to each subgroup here. All lanes join the final fold.
+        const unsigned mask = 0xffu << (8 * owner);
+        for (int step = 4; step; step /= 2) {
+            prod += __shfl_xor_sync(mask, prod, step, 8);
+            offs += __shfl_xor_sync(mask, offs, step, 8);
+        }
+        if (!group) {
+            const float d = __fmul_rn(__half2float(__ushort_as_half(q35::le16(p))), a.scale);
+            const float m = __fmul_rn(__half2float(__ushort_as_half(q35::le16(p + 2))), a.scale);
+            total = __fadd_rn(total, __fsub_rn(__fmul_rn(d, float(prod)), __fmul_rn(m, float(offs))));
+        }
+    }
+    total = __fadd_rn(total, __shfl_xor_sync(0xffffffff, total, 16));
+    total = __fadd_rn(total, __shfl_xor_sync(0xffffffff, total, 8));
+    if (!lane) out[(size_t) blockIdx.y * cols + o] = total;
+}
+
+void q35_recurrent_q8k(const DW& w, const float* x, int live, void* packed, float* out, int rows, void* st) {
+    const int blocks = live / 256;
+    if (!x || !packed || !out || !w.p || w.type != T_Q4_K || w.n_out != N ||
+        (blocks != 4 && blocks != 6) || w.n_in != live || live % 256 ||
+        w.row_bytes != (size_t) blocks * 144 || rows < 1 || rows > 512)
+        throw std::runtime_error("35b: Q8_K recurrent projection requires compact complete Q4_K blocks");
+    auto* q = static_cast<Q35Q8KBlock*>(packed);
+    const auto s = (cudaStream_t) st;
+    k_q35_q8k_pack<<<rows * blocks, 256, 0, s>>>(x, q);
+    ck_launch("35b recurrent Q8_K pack");
+    k_q35_q4k_q8k<<<dim3((w.n_out + 7) / 8, rows), 256, 0, s>>>(static_cast<const uint8_t*>(w.p), q, out, blocks, w.n_out);
+    ck_launch("35b recurrent Q4_K x Q8_K");
+}
+
 struct Q35MmqGroup {
     int8_t qs[32];
     float d;

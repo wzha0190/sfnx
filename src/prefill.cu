@@ -340,6 +340,7 @@ struct Engine::Pf {
 #if FNX_35B
     void* ff_xq;                      // padded SwiGLU rows in original K-block coordinates
     void* q35_mmq = nullptr;
+    void* q35_rec_q8k = nullptr;
 #endif
     uint16_t* h16;                    // the experts' swiglu rows as f16, for the tensor-core down product
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
@@ -777,6 +778,8 @@ void Engine::prefill_alloc() {
         p->inj_f = palloc<float>((size_t) pf_c_ * HC);
         p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
 #if FNX_35B
+        if (w.q35_rec_q8k)
+            p->q35_rec_q8k = palloc<uint8_t>((size_t) pf_c_ * (w.nv() * HS / 256) * Q35_Q8K_BLOCK_BYTES);
         if (b.q35_mmq_trunk || env_flag("FNX_Q35_PREFILL_MMQ")) {
             const int cols = std::max({N, w.ssm_pack_cols, TOPK * w.ff_pack_cols});
             p->q35_mmq = palloc<uint8_t>((size_t) pf_c_ * cols / 32 * Q35_MMQ_GROUP_BYTES);
@@ -1289,7 +1292,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                                 p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
 #if FNX_35B
                     if (dump && l == 0) trace("gdn_out" + std::to_string(c), l, pos0[j], p.y32, nv * HS, c);
-                    if (p.q35_mmq && C < 64) {
+                    if (p.q35_rec_q8k) {
+                        q35_recurrent_q8k(L.ssm_out, p.y32, nv * HS, p.q35_rec_q8k, p.bo_a, C, s);
+                    } else if (p.q35_mmq && C < 64) {
                         q35_mmq_project(L.ssm_out, p.y32, nv * HS, w.ssm_pack32, p.q35_mmq, p.bo_a, C, s);
                     } else {
                         k_q35_packed_f16<<<grid_for((size_t) C * w.ssm_pack_cols), 256, 0, s>>>(
