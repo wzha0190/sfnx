@@ -10,7 +10,7 @@ from gguf import GGUFReader, dequantize
 from q35_layer_cmp import score
 from q35_mmq_replay import project
 from q35_prefill_trace import POSITIONS, load
-from refio import records
+from refio import records, tokens
 
 
 def shard_rows(card):
@@ -63,15 +63,68 @@ def compare(trace, tensors, cpu):
     return res
 
 
+def ref_stages(path, chunks):
+    names = {
+        "hc_mixed-0": ("attn_in", "ffn_in"),
+        "linear_attn_qkvz-0": ("qkvz",),
+        "beta_alpha-0": ("ab",),
+        "final_output-0": ("gdn_out",),
+        "linear_attn_out-0": ("gdn_sum",),
+        "l_last-0": ("residual",),
+    }
+    grouped = {k: [] for k in names}
+    for key, x in records(path):
+        if key in grouped:
+            grouped[key].append(x)
+    result = {}
+    for key, labels in names.items():
+        rows = grouped[key]
+        if len(rows) != len(labels) * len(chunks):
+            raise ValueError(f"{path}: incomplete tap {key} ({len(rows)} records)")
+        for i, label in enumerate(labels):
+            result[label] = np.concatenate([v.reshape(n, -1) for v, n in zip(rows[i::len(labels)], chunks, strict=True)])
+    return result
+
+
+def reference_modes(volta512, volta257, native, tensors):
+    if len(tokens(volta512)) != 512 or tokens(volta512) != tokens(volta257):
+        raise ValueError("Volta captures must contain the same 512 input tokens")
+    a, b = ref_stages(volta512, (512,)), ref_stages(volta257, (257, 255))
+    result = {"split_vs_unsplit": {k: score(a[k], b[k]) for k in a}, "projection_modes": {}}
+    for weight, inp, out in (("attn_qkv_gate.weight", "attn_in", "qkvz"), ("ssm_out.weight", "gdn_out", "gdn_sum")):
+        t = tensors[weight]
+        w = dequantize(t.data, t.tensor_type)
+        # Distinguish accumulation/output rounding from activation quantization.
+        # Neither FP16 approximation claims to emulate Volta's accumulator.
+        x, y = a[inp][::4], a[out][::4]
+        p16 = x.astype("f2").astype("f4") @ w.astype("f2").astype("f4").T
+        result["projection_modes"][weight] = {
+            key: score(y, z) for key, z in (
+                ("f32", x @ w.T), ("f16_inputs_f32_accum", p16),
+                ("f16_io_f32_accum", p16.astype("f2").astype("f4")), ("mmq", project(t, x, "mmq")),
+            )
+        }
+    rows = [p for p in POSITIONS if p < 512]
+    result["native_vs_volta512"] = {name: score(a[name][rows], captured(native, name, None, rows))
+                                    for name in ("attn_in", "ffn_in", "gdn_sum")}
+    for c in range(3):
+        q, _, v = shard_rows(c)
+        result["native_vs_volta512"][f"qkvz{c}"] = score(a["qkvz"][rows][:, q], captured(native, "gdn_qkvz", c, rows))
+        result["native_vs_volta512"][f"gdn_out{c}"] = score(a["gdn_out"][rows][:, v], captured(native, "gdn_out", c, rows))
+    return result
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("model", type=Path)
     p.add_argument("cpu512", type=Path)
     p.add_argument("native_unsplit", type=Path)
+    p.add_argument("--volta", type=Path, nargs=2, metavar=("UB512", "UB257"))
     args = p.parse_args()
     names = ("attn_qkv_gate.weight", "ssm_beta_alpha.weight", "ssm_out.weight")
     g = GGUFReader(args.model)
     weights = {t.name.removeprefix("blk.0."): t for t in g.tensors if t.name in {f"blk.0.{n}" for n in names}}
     cpu = {k: v.reshape(512, -1) for k, v in records(args.cpu512) if k in ("linear_attn_qkvz-0", "final_output-0")}
     trace = load(args.native_unsplit)
-    print(json.dumps(compare(trace, weights, cpu), indent=2, allow_nan=False))
+    result = reference_modes(*args.volta, trace, weights) if args.volta else compare(trace, weights, cpu)
+    print(json.dumps(result, indent=2, allow_nan=False))
