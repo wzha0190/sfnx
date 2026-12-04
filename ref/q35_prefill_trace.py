@@ -11,6 +11,7 @@ from refio import records
 POSITIONS = (0, 255, 256, 257, 258, 2047, 2048, 2050, 2051, 2052, 3691)
 STAGES = ("attn_in", "ffn_in", "router")
 POOL, BUDGET, CARDS, EXPERTS, USED = 4, 512, 3, 256, 8
+RECURRENT = ("gdn_qkvz", "gdn_ab", "gdn_out", "gdn_local")
 
 
 def load(path):
@@ -62,6 +63,10 @@ def compare(a, b):
     sparse = [pos for pos in POSITIONS if (pos + 1) // POOL > BUDGET]
     expected.update((pos, 3, stage) for pos in sparse
                     for stage in ("qsa_scores", *(f"qsa_cells{c}" for c in range(CARDS))))
+    gdn = ["gdn_sum", *(f"{s}{c}" for s in RECURRENT for c in range(CARDS))]
+    detailed = any(stage == "gdn_sum" for _, _, stage in a)
+    if detailed:
+        expected.update((pos, 0, stage) for pos in POSITIONS for stage in gdn)
     if a.keys() != expected or b.keys() != expected:
         raise ValueError("prompt trace does not cover the expected rows and stages")
     result = {}
@@ -85,6 +90,13 @@ def compare(a, b):
                         cutoffs.append(dict(layer=layer, removed=sorted(i - j), added=sorted(j - i),
                                             unsplit_margin=mi, split_margin=mj))
         result[pos] = {"deltas": changed, "route_changes": cutoffs}
+        if detailed:
+            result[pos]["layer0"] = {}
+            for stage in gdn:
+                x, y = (t[pos, 0, stage].astype(np.float64) for t in (a, b))
+                if x.shape != y.shape:
+                    raise ValueError(f"row {pos}: layer-0 shard size changed in {stage}")
+                result[pos]["layer0"][stage] = float(np.linalg.norm(x - y) / max(np.linalg.norm(x), 1e-30))
         if pos in sparse:
             i, mi = qsa_check(a, pos)
             j, mj = qsa_check(b, pos)

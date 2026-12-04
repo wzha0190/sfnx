@@ -1095,11 +1095,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // Compare absolute rows across prompt schedules, including the first
     // sparse row (2051), without dumping every residual in the prompt.
     constexpr int trace_pos[] = {0, 255, 256, 257, 258, 2047, 2048, 2050, 2051, 2052, 3691};
-    auto trace = [&](const char* name, int l, int start, const float* x, int n) {
+    auto trace = [&](const std::string& name, int l, int start, const float* x, int n, int card = 0) {
         if (!dump) return;
         for (int pos : trace_pos)
             if (pos >= start && pos < start + C)
-                dump_dev(std::string(name) + "@" + std::to_string(pos), l, x + (size_t) (pos - start) * n, 1, n);
+                dump_dev(name + "@" + std::to_string(pos), l, x + (size_t) (pos - start) * n, 1, n, card);
     };
 #endif
     // with an ExpertCache: the pass's expert tables, each layer's experts not in a slot at stage[l & 1] (as many as
@@ -1229,7 +1229,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, p.mixed,
                             p.inj_a, C, s);
 #if FNX_35B
-                if (c == 0) trace("attn_in", l, pos0[j], p.mixed, N);
+                if (dump && c == 0) trace("attn_in", l, pos0[j], p.mixed, N);
 #endif
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
@@ -1242,9 +1242,16 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
 #endif
                     pf_sgemm(p, L.ab, 2 * nv, N, p.mixed, C, p.ab, 2 * nv);
-                    gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
-                               p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
 #if FNX_35B
+                    if (dump && l == 0) {
+                        trace("gdn_qkvz" + std::to_string(c), l, pos0[j], p.qkvz, rs_qkvz, c);
+                        trace("gdn_ab" + std::to_string(c), l, pos0[j], p.ab, 2 * nv, c);
+                    }
+#endif
+                    gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
+                                p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
+#if FNX_35B
+                    if (dump && l == 0) trace("gdn_out" + std::to_string(c), l, pos0[j], p.y32, nv * HS, c);
                     if (p.q35_mmq && C < 64) {
                         q35_mmq_project(L.ssm_out, p.y32, nv * HS, w.ssm_pack32, p.q35_mmq, p.bo_a, C, s);
                     } else {
@@ -1253,6 +1260,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         ckc(cudaGetLastError(), "35b recurrent prefill activation packing");
                         pf_q35_xh(p, L.ssm_out, C, p.bo_a, N, s);
                     }
+                    if (dump && l == 0) trace("gdn_local" + std::to_string(c), l, pos0[j], p.bo_a, N, c);
 #else
                     pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s);
 #endif
@@ -1359,19 +1367,22 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 cudaStream_t s = b.st;
                 const int P = C * TOPK, ffs = w.ff1 - w.ff0;
                 DW gu_e = L.gu_e, down_e = L.down_e;
+#if FNX_35B
+                if (dump && l == 0 && c == 0) trace("gdn_sum", l, pos0[j], p.bo_a, N);
+#endif
                 if (staging) {
                     gu_e.ep = p.ep_gu + (size_t) l * NEXP, down_e.ep = p.ep_dn + (size_t) l * NEXP;
                     if (j == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
                 }
                 pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, s);
 #if FNX_35B
-                if (c == 0) trace("ffn_in", l, pos0[j], p.mixed, N);
+                if (dump && c == 0) trace("ffn_in", l, pos0[j], p.mixed, N);
 #endif
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
                 pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
 #if FNX_35B
-                if (c == 0) trace("router", l, pos0[j], p.logits, NEXP + 1);
+                if (dump && c == 0) trace("router", l, pos0[j], p.logits, NEXP + 1);
                 if (p.q35_mmq) {
                     if (staging) throw std::runtime_error("35b: prompt MMQ requires directly resident experts");
                     q35_mmq_ffn(gu_e, down_e, L.gu_e_stride, L.down_e_stride, p.topi, p.mixed,
