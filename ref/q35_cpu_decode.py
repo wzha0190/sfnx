@@ -122,19 +122,24 @@ class Decode:
         return self.dot(self.t["output.weight"], x)[0]
 
 
-def compare(engine, gate, fixture, width, limit, tap=None):
+def compare(engine, gate, fixture, width, limit, tap=None, matched_tag=None):
     ids = tokens(fixture)
     path = gate / f"{fixture.stem}.cpu.lgr"
     reference = readings(path)
-    if next(reference) != struct.pack(f"<{len(ids)}i", *ids):
+    match = readings(gate / f"{fixture.stem}.{matched_tag}.lgr") if matched_tag else None
+    packed = struct.pack(f"<{len(ids)}i", *ids)
+    if next(reference) != packed or (match is not None and next(match) != packed):
         raise ValueError("token fixture differs from the frozen reference")
     if tap:
         if tokens(tap) != ids:
             raise ValueError("tap token mismatch")
         gathered = engine.inputs(ids)
-        want = {n: v for n, v in records(tap) if n in ("hc_init", "ple_embd")}
+        want = {"hc_init": [], "ple_embd": []}
+        for n, v in records(tap):
+            if n in want:
+                want[n].append(v.ravel())
         for n, a in zip(("hc_init", "ple_embd"), gathered, strict=True):
-            if not np.array_equal(want[n].reshape(a.shape), a):
+            if not want[n] or not np.array_equal(np.concatenate(want[n]), a.ravel()):
                 raise ValueError(f"{n} gather does not reproduce the captured values")
     envelope = read_frozen(gate)[fixture.stem]
     logits = None
@@ -147,11 +152,15 @@ def compare(engine, gate, fixture, width, limit, tap=None):
             break
         data = logits.tolist()
         top, lse = peak_and_lse(data)
-        error = measure(row, (row[0], top, lse, data))
+        actual = (row[0], top, lse, data)
+        error = measure(row, actual)
         bounds = envelope[i]["limit"]
         rows.append({"max_abs": error[0], "bkl": error[1], "greedy": top, "allowed": envelope[i]["top"],
                      "violates_pair": any(a > b for a, b in zip(error, bounds, strict=True)),
                      "violates_greedy": top not in envelope[i]["top"]})
+        if match is not None:
+            ma, kl = measure(next(match), actual)
+            rows[-1]["matched_control"] = {"max_abs": ma, "bkl": kl}
         print(f"prompt width {width} teacher row {i}: max abs {error[0]:.9g} KL {error[1]:.9g}", flush=True)
         if i + 1 < limit:
             logits = engine.step([row[0]], True)
@@ -165,8 +174,9 @@ if __name__ == "__main__":
     p.add_argument("--width", required=True, type=int, choices=(1, 512))
     p.add_argument("--limit", type=int, choices=range(1, 17), default=16)
     p.add_argument("--tap", type=Path)
+    p.add_argument("--matched-control", choices=("cpu-incremental",))
     a = p.parse_args()
     e = Decode(a.model, a.library)
-    r = compare(e, a.gate, a.fixture, a.width, a.limit, a.tap)
+    r = compare(e, a.gate, a.fixture, a.width, a.limit, a.tap, a.matched_control)
     with a.out.open("x") as f:
         json.dump({"width": a.width, "prompt": a.fixture.stem, "rows": r}, f, indent=2, allow_nan=False)

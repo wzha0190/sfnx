@@ -2,6 +2,7 @@
 #include "../src/q35_gguf.hpp"
 #include "../src/q35_load.hpp"
 #include "../src/model.hpp"
+#include "../src/q35_quant.hpp"
 #include "../src/q35_rows.hpp"
 
 #include <array>
@@ -14,6 +15,31 @@ using namespace fnx::q35;
 namespace {
 void check(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
+}
+
+void q8k_boundary_test() {
+    // Both of the 256-column FFN blocks cross shards. Compare the
+    // permutable reduction with a reference scan in original column order.
+    std::array<float, ff> data{};
+    data[159] = 4;
+    data[160] = -4;
+    data[319] = -7;
+    data[320] = 7;
+    for (int start = 0; start < ff; start += 256) {
+        Q8KExtremum ideal{0, std::numeric_limits<int>::max()};
+        Q8KExtremum parts[cards] = {ideal, ideal, ideal};
+        for (int j = start; j < start + 256; ++j) {
+            const Q8KExtremum cur{data[j], j};
+            if (std::abs(cur.value) > std::abs(ideal.value)) ideal = cur;
+            for (int c = 0; c < cards; ++c)
+                if (balanced.ff_slice(c).has(j)) parts[c] = merge_q8k_extremum(parts[c], cur);
+        }
+        for (int c = 0; c < cards; ++c) {
+            const auto winner = merge_q8k_extremum(parts[(c + 2) % cards],
+                merge_q8k_extremum(parts[c], parts[(c + 1) % cards]));
+            check(winner.column == ideal.column && winner.value == ideal.value, "bad Q8_K shared signed scale");
+        }
+    }
 }
 
 void split_test(const Split& s) {
@@ -256,6 +282,7 @@ int main(int argc, char** argv) {
         split_test(whole_keys);
         ring_test();
         quant_rows_test();
+        q8k_boundary_test();
         pack_test(balanced);
         pack_test(whole_keys);
         if (full) {

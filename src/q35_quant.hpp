@@ -14,6 +14,18 @@ namespace fnx::q35 {
 
 Q35_QUANT_HD constexpr uint16_t le16(const uint8_t* p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
 
+// The Q8_K scale is based on the signed extremum, not just its magnitude.
+// Keep the original column for ties when merging results from different cards.
+struct Q8KExtremum {
+    float value;
+    int column;
+};
+
+Q35_QUANT_HD constexpr Q8KExtremum merge_q8k_extremum(Q8KExtremum a, Q8KExtremum b) {
+    const float am = a.value < 0 ? -a.value : a.value, bm = b.value < 0 ? -b.value : b.value;
+    return bm > am || (bm == am && b.column < a.column) ? b : a;
+}
+
 template <class Half>
 Q35_QUANT_HD inline float q4_k_value(const uint8_t* p, int i, Half half) {
     const auto* s = p + 4;

@@ -1,11 +1,10 @@
-"""Policy v2: bound 35B candidates by llama.cpp's own spread across supported execution modes.
+"""Diagnostic v2: measure 35B candidates against llama.cpp's spread across execution modes.
 
-v1 (q35_accept.py) froze bounds from CPU-512 vs Volta-512 prefill only. On 2026-12-04 it
-also rejected llama.cpp's own Volta single-row decoder, so v1 is not attainable by any
-single-row decoder. v2 keeps v1's form (per row, full vocabulary, max |delta| and the larger
-directional KL, no epsilon) but takes each row's limits and allowed greedy IDs from every pair
-of reference-only modes. It is frozen from reference artifacts alone, before any candidate
-output exists in the evidence directory, and v1 results stay on record.
+v1 (q35_accept.py) froze bounds from CPU-512 vs Volta-512 and remains the acceptance gate.
+Those bounds reject the pinned llama.cpp Volta incremental mode; that does not prove
+any single-row implementation must fail. v2 retains the per-row max |delta| and larger
+directional KL, taking its limits and greedy IDs from the frozen reference modes.
+Its outputs cannot grant native acceptance or unlock downstream checks.
 """
 import argparse
 import itertools

@@ -39,6 +39,18 @@ class CpuDot:
             dot.argtypes = (ct.c_int, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_int)
             dot.restype = None
 
+    def q8k_rows(self, activation):
+        rows = np.ascontiguousarray(activation, dtype=np.float32)
+        if rows.ndim != 2 or rows.shape[1] % 256:
+            raise ValueError("Q8_K rows must contain whole original blocks")
+        width = rows.shape[1]
+        size = self.lib.ggml_row_size(GGMLQuantizationType.Q8_K.value, width)
+        result = np.zeros((len(rows), size), dtype=np.uint8)
+        quant = self.quants["Q8_K"]
+        for i in range(len(rows)):
+            quant(rows[i].ctypes.data, result[i].ctypes.data, width)
+        return result.reshape(len(rows), width // 256, -1)
+
     def __call__(self, tensor, activation):
         if tensor.tensor_type.name not in self.ops:
             raise ValueError(f"unsupported GGUF matrix: {tensor.tensor_type}")

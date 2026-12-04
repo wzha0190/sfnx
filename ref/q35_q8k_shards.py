@@ -15,13 +15,16 @@ from q35_recurrent_trace_replay import shard_rows
 from refio import tokens
 
 
-def quantize_shards(activation, owners):
+def quantize_shards(activation, owners, check_layout=False):
     """Only exchange (signed value, original index) for intersected blocks."""
     rows, width = activation.shape
+    owners = [np.sort(i) for i in owners]
     if width % 256 or not np.array_equal(np.sort(np.concatenate(owners)), np.arange(width)):
         raise ValueError("shards must partition original Q8_K columns")
     local = np.zeros_like(activation)
     shared = np.zeros_like(activation)
+    codes = np.empty(activation.shape, dtype=np.int8)
+    scales = np.empty((rows, width // 256), dtype=np.float32)
     counts = []
     for start in range(0, width, 256):
         chunk = activation[:, start:start + 256]
@@ -37,13 +40,20 @@ def quantize_shards(activation, owners):
         def q(x, s):
             inv = np.divide(np.float32(-127), s, out=np.zeros_like(s), where=s != 0)
             step = np.divide(np.float32(1), inv, out=np.zeros_like(inv), where=inv != 0)
-            return np.minimum(np.rint(x * inv), np.float32(127)) * step
+            value = np.minimum(np.rint(x * inv), np.float32(127))
+            return value, step
 
         for j, i in enumerate(groups):
-            local[:, start + i] = q(chunk[:, i], values[:, j:j + 1])
-            shared[:, start + i] = q(chunk[:, i], pick)
+            iq, scale = q(chunk[:, i], values[:, j:j + 1])
+            local[:, start + i] = iq * scale
+            iq, scale = q(chunk[:, i], pick)
+            shared[:, start + i] = iq * scale
+            codes[:, start + i] = iq.astype("i1")
+            scales[:, start // 256] = scale.ravel()
     if not np.array_equal(shared, cast(activation, "q8_K")):
         raise RuntimeError("a merged block scale did not reproduce all canonical activations")
+    if check_layout:
+        return local, shared, counts, scales, codes.reshape(rows, width // 256, 256)
     return local, shared, counts
 
 
@@ -56,13 +66,24 @@ def replay(model, tap, fixture, library):
     ff = [np.arange(a, b) for a, b in ((0, 160), (160, 320), (320, 512))]
 
     def check(a, w, partition):
-        local, exact, counts = quantize_shards(a, partition)
+        local, exact, counts, scales, codes = quantize_shards(a, partition, check_layout=True)
+        block = dot.q8k_rows(a)
+        if block.shape[-1] != 292:
+            raise ValueError("unexpected pinned Q8_K block ABI")
+        ref_scales = block[..., :4].copy().view("<f4")[..., 0]
+        ref_codes = block[..., 4:260].view("i1")
+        ref_sums = block[..., 260:].copy().view("<i2")
+        sums = codes.reshape(*codes.shape[:2], 16, 16).sum(-1)
+        nonzero = scales != 0  # the pinned quantizer doesn't initialize bsums for all-zero blocks
+        np.testing.assert_array_equal(scales, ref_scales)
+        np.testing.assert_array_equal(codes, ref_codes)
+        np.testing.assert_array_equal(sums[nonzero], ref_sums[nonzero])
 
         def sum_of_parts(x):
             return sum(x[:, i] @ w[:, i].T for i in partition)
 
         z = exact @ w.T
-        return {"counts": counts,
+        return {"counts": counts, "pinned_scale_code_sum": True,
                 "shared_scale_projection": score(z, sum_of_parts(exact)),
                 "shard_local_projection": score(z, sum_of_parts(local))}
 
