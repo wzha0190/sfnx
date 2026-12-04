@@ -42,6 +42,27 @@ void q8k_boundary_test() {
     }
 }
 
+void q8k_dot_test() {
+    for (bool q6 : {false, true}) {
+        std::array<uint8_t, 210> raw{};
+        for (int i = 0; i < (int) raw.size(); ++i) raw[i] = (uint8_t) (i * 73 + 11);
+        // Exact unit scales isolate the packed integer contribution.
+        const auto half = [](uint16_t) { return 1.f; };
+        Q8KDotTerms whole, part[2];
+        int scalar = 0;
+        for (int j = 0; j < 256; ++j) {
+            const int code = j % 255 - 127;
+            auto term = q8k_terms(q6 ? q6_k_components(raw.data(), j) : q4_k_components(raw.data(), j), code);
+            part[j >= 160] += term;
+            whole += term;
+            scalar += code * (int) (q6 ? q6_k_value(raw.data(), j, half) : q4_k_value(raw.data(), j, half));
+        }
+        part[1] += part[0];
+        check(whole.product == part[1].product && whole.offset == part[1].offset, "Q8_K masked terms changed on merge");
+        check(whole.product - whole.offset == scalar, "Q8_K integer terms disagree with scalar decoder");
+    }
+}
+
 void split_test(const Split& s) {
     int nq[3] = {6, 5, 5};
     int ff_sizes[3] = {160, 160, 192};
@@ -283,6 +304,7 @@ int main(int argc, char** argv) {
         ring_test();
         quant_rows_test();
         q8k_boundary_test();
+        q8k_dot_test();
         pack_test(balanced);
         pack_test(whole_keys);
         if (full) {

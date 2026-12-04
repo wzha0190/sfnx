@@ -21,28 +21,57 @@ struct Q8KExtremum {
     int column;
 };
 
+// Integer terms are independent of the activation scale and sum exactly
+// across sparse owners of a block. Apply its original scales after the merge.
+struct Q8KDotTerms {
+    int product = 0;
+    int offset = 0;
+
+    Q35_QUANT_HD constexpr Q8KDotTerms& operator+=(Q8KDotTerms other) {
+        product += other.product;
+        offset += other.offset;
+        return *this;
+    }
+};
+
 Q35_QUANT_HD constexpr Q8KExtremum merge_q8k_extremum(Q8KExtremum a, Q8KExtremum b) {
     const float am = a.value < 0 ? -a.value : a.value, bm = b.value < 0 ? -b.value : b.value;
     return bm > am || (bm == am && b.column < a.column) ? b : a;
 }
 
-template <class Half>
-Q35_QUANT_HD inline float q4_k_value(const uint8_t* p, int i, Half half) {
+struct KValue { int scale, code, min; };
+
+Q35_QUANT_HD constexpr KValue q4_k_components(const uint8_t* p, int i) {
     const auto* s = p + 4;
     const int g = i / 32;
     const int sc = g < 4 ? s[g] & 63 : (s[g + 4] & 15) | ((s[g - 4] >> 6) << 4);
     const int mn = g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) | ((s[g] >> 6) << 4);
     const int q = (p[16 + g / 2 * 32 + i % 32] >> (4 * (g % 2))) & 15;
-    return half(le16(p)) * sc * q - half(le16(p + 2)) * mn;
+    return {sc, q, mn};
 }
 
-template <class Half>
-Q35_QUANT_HD inline float q6_k_value(const uint8_t* p, int i, Half half) {
+Q35_QUANT_HD constexpr KValue q6_k_components(const uint8_t* p, int i) {
     const int lane = i % 32, quarter = (i / 32) % 4, group = i / 128;
     const unsigned lo = (p[group * 64 + (quarter % 2) * 32 + lane] >> (quarter / 2 * 4)) & 15;
     const unsigned hi = (p[128 + group * 32 + lane] >> (quarter * 2)) & 3;
     const int q = int(lo | hi << 4) - 32, sc = int(int8_t(p[192 + i / 16]));
-    return half(le16(p + 208)) * sc * q;
+    return {sc, q, 0};
+}
+
+Q35_QUANT_HD constexpr Q8KDotTerms q8k_terms(KValue v, int act) {
+    return {v.scale * v.code * act, v.min * act};
+}
+
+template <class Half>
+Q35_QUANT_HD inline float q4_k_value(const uint8_t* p, int i, Half half) {
+    const auto v = q4_k_components(p, i);
+    return half(le16(p)) * v.scale * v.code - half(le16(p + 2)) * v.min;
+}
+
+template <class Half>
+Q35_QUANT_HD inline float q6_k_value(const uint8_t* p, int i, Half half) {
+    const auto v = q6_k_components(p, i);
+    return half(le16(p + 208)) * v.scale * v.code;
 }
 
 }  // namespace fnx::q35
