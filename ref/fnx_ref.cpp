@@ -131,6 +131,8 @@ int main(int argc, char** argv) try {
         toks.resize((size_t) count);
     }
     const int n = (int) toks.size();
+    const char* last = std::getenv("REF_LAST_ONLY");
+    if (last && std::strcmp(last, "1")) throw std::runtime_error("REF_LAST_ONLY: expected 1 or unset");
     std::vector<float> tf(toks.begin(), toks.end());
     put(c.out, "tokens", {(int64_t) n}, tf);
     llama_context_params cp = llama_context_default_params();
@@ -151,7 +153,7 @@ int main(int argc, char** argv) try {
             b.pos[i] = p0 + i;
             b.n_seq_id[i] = 1;
             b.seq_id[i][0] = 0;
-            b.logits[i] = 1;
+            b.logits[i] = !last || p0 + i == n - 1;
         }
         if (llama_decode(ctx, b) != 0) { std::fprintf(stderr, "decode failed\n"); return 1; }
     }

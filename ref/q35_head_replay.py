@@ -10,7 +10,6 @@ import numpy as np
 from gguf import GGUFReader
 
 from q35_accept import readings
-from q35_control_layers import read_ref
 from q35_layer_cmp import grouped, score
 from q35_mmq_replay import project
 from refio import tokens
@@ -33,13 +32,18 @@ def main():
     p.add_argument("native_logits", type=Path)
     args = p.parse_args()
     ids = tokens(args.prompt)
-    v = read_ref(args.volta, ids, 512)["result_norm"][-1:]
+    if tokens(args.volta) != ids:
+        raise ValueError("Volta layer dump has different prompt IDs")
+    dump = grouped(args.volta)
+    v = dump["result_norm"][-1:]
     n = grouped(args.native)["result_norm"][-1:]
     reader = GGUFReader(args.model)
     weights = next(t for t in reader.tensors if t.name == "output.weight")
     norms = np.concatenate((v, n))
     volta = first_logits(args.reference_logits, ids)
     native = first_logits(args.native_logits, ids)
+    if not np.array_equal(dump["result_output"][-1:], volta):
+        raise ValueError("Volta dump logits differ from the frozen output; do not score a different graph")
     result = {}
     for mode in ("mmq", "q8_1", "f16", "f32"):
         parts = []
