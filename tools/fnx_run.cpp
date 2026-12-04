@@ -64,6 +64,7 @@ static double median(std::vector<double> v) {
 static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, const char* ref_path, int T, const char* out_path,
                       bool prefill) {
     const std::vector<int> prompt = ref_tokens(prompt_path);
+    if (prompt.empty()) { std::fprintf(stderr, "logits needs prompt tokens\n"); return 2; }
     if (T < 1 || T > fnx::MAXT) { std::fprintf(stderr, "T: 1..%d\n", fnx::MAXT); return 2; }
     // the continuation's tokens (fnx_logref's records)
     std::vector<int> cont;
@@ -72,7 +73,8 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
         char magic[4];
         uint32_t k = 0;
         int32_t np = 0, ns = 0;
-        if (!f || std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "LGR1", 4) || std::fread(&k, 4, 1, f) != 1 ||
+        if (!f || std::fread(magic, 1, 4, f) != 4 || (std::memcmp(magic, "LGR1", 4) && std::memcmp(magic, "LGR2", 4)) ||
+            std::fread(&k, 4, 1, f) != 1 ||
             std::fread(&np, 4, 1, f) != 1) { std::fprintf(stderr, "%s: not an .lgr file\n", ref_path); return 1; }
         std::vector<int32_t> pr((size_t) np);
         if (std::fread(pr.data(), 4, pr.size(), f) != pr.size() || std::fread(&ns, 4, 1, f) != 1) return 1;
@@ -85,11 +87,13 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
         }
         std::fclose(f);
     }
-    constexpr uint32_t K = 64;
+    const bool full = fnx::env_flag("FNX_LOGREF_FULL");
+    const int vocab = m.cards[fnx::NCARD - 1].v1;
+    const uint32_t K = full ? (uint32_t) vocab : 64;
     std::FILE* out = std::fopen(out_path, "wb");
     if (!out) { std::perror(out_path); return 1; }
     const int32_t np = (int32_t) prompt.size(), ns = (int32_t) cont.size();
-    std::fwrite("LGR1", 1, 4, out);
+    std::fwrite(full ? "LGR2" : "LGR1", 1, 4, out);
     std::fwrite(&K, 4, 1, out);
     std::fwrite(&np, 4, 1, out);
     for (int t : prompt) {
@@ -108,8 +112,9 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
             const float lse = (float) (mx + std::log(s));
             std::vector<int> idx((size_t) vocab);
             std::iota(idx.begin(), idx.end(), 0);
-            std::partial_sort(idx.begin(), idx.begin() + K, idx.end(),
-                              [&](int a, int b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
+            if (!full)
+                std::partial_sort(idx.begin(), idx.begin() + K, idx.end(),
+                                  [&](int a, int b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
             const int32_t taken = cont[(size_t) written];
             std::fwrite(&taken, 4, 1, out);
             std::fwrite(&lse, 4, 1, out);
@@ -120,7 +125,6 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
             }
         }
     };
-    const int vocab = m.cards[fnx::NCARD - 1].v1;
     // FNX_IMAGES=FILE.sve (img_logref's): each run of image-pad tokens takes the file's next picture (its cells get
     // ids of their own, its rows and grid go to set_images)
     std::vector<int> feed = prompt;

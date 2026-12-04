@@ -5,10 +5,10 @@
 //
 //   fnx_logref MODEL.gguf PROMPT.bin N OUT.lgr [CONT.lgr]      (N steps; CONT: take its tokens instead of greedy)
 //   env FNX_LOGREF_GPU=0: CPU only; FNX_LOGREF_UBATCH=n: the prompt in batches of n (default 512); FNX_LOGREF_KV=q8_0:
-//   a q8_0 K/V cache
+//   a q8_0 K/V cache. FNX_LOGREF_FULL=1: write every vocabulary logit, ordered by token ID.
 //
-// OUT.lgr: "LGR1", u32 K, i32 n_prompt, i32 prompt[n_prompt], i32 n_steps, then per step i (the distribution of the
-// token after prompt + steps 0..i-1): i32 token taken, f32 lse, K x (i32 id, f32 logit) by logit descending.
+// OUT.lgr: "LGR1", u32 K, i32 n_prompt, i32 prompt[n_prompt], i32 n_steps, then i32 token taken, f32 lse,
+// K x (i32 id, f32 logit) by logit descending. Full rows use "LGR2" and token-ID order with K = vocabulary size.
 #include "llama.h"
 #include "logref_yarn.hpp"
 
@@ -46,7 +46,8 @@ static std::vector<int> read_lgr_tokens(const char* path) {
     char magic[4];
     uint32_t k = 0;
     int32_t np = 0, ns = 0;
-    if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "LGR1", 4) || std::fread(&k, 4, 1, f) != 1 ||
+    if (std::fread(magic, 1, 4, f) != 4 || (std::memcmp(magic, "LGR1", 4) && std::memcmp(magic, "LGR2", 4)) ||
+        std::fread(&k, 4, 1, f) != 1 ||
         std::fread(&np, 4, 1, f) != 1)
         throw std::runtime_error("cont: header");
     std::fseek(f, (long) np * 4, SEEK_CUR);
@@ -63,7 +64,7 @@ static std::vector<int> read_lgr_tokens(const char* path) {
 }
 
 // the step record for one row of logits; returns the argmax (the lower id on a tie)
-static int put_step(std::FILE* f, const float* lg, int n_vocab, int taken_or_neg) {
+static int put_step(std::FILE* f, const float* lg, int n_vocab, int taken_or_neg, bool full) {
     float mx = -INFINITY;
     int best = 0;
     for (int i = 0; i < n_vocab; ++i)
@@ -73,11 +74,12 @@ static int put_step(std::FILE* f, const float* lg, int n_vocab, int taken_or_neg
     const float lse = (float) (mx + std::log(s));
     std::vector<int> idx((size_t) n_vocab);
     std::iota(idx.begin(), idx.end(), 0);
-    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
+    if (!full)
+        std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
     const int32_t taken = taken_or_neg >= 0 ? taken_or_neg : best;
     std::fwrite(&taken, 4, 1, f);
     std::fwrite(&lse, 4, 1, f);
-    for (uint32_t k = 0; k < K; ++k) {
+    for (uint32_t k = 0, nk = full ? (uint32_t) n_vocab : K; k < nk; ++k) {
         const int32_t id = idx[k];
         std::fwrite(&id, 4, 1, f);
         std::fwrite(&lg[id], 4, 1, f);
@@ -93,6 +95,9 @@ int main(int argc, char** argv) {
     try {
         const std::vector<int> prompt = read_prompt(argv[2]);
         const int N = std::atoi(argv[3]);
+        if (prompt.empty() || N < 1) throw std::runtime_error("reference needs a nonempty prompt and a positive step count");
+        const char* full_env = std::getenv("FNX_LOGREF_FULL");
+        const bool full = full_env && std::strcmp(full_env, "1") == 0;
         std::vector<int> cont;
         if (argc > 5) {
             cont = read_lgr_tokens(argv[5]);
@@ -121,8 +126,9 @@ int main(int argc, char** argv) {
         std::FILE* out = std::fopen(argv[4], "wb");
         if (!out) { std::perror(argv[4]); return 1; }
         const int32_t np = (int32_t) prompt.size(), ns = N;
-        std::fwrite("LGR1", 1, 4, out);
-        std::fwrite(&K, 4, 1, out);
+        std::fwrite(full ? "LGR2" : "LGR1", 1, 4, out);
+        const uint32_t nk = full ? (uint32_t) n_vocab : K;
+        std::fwrite(&nk, 4, 1, out);
         std::fwrite(&np, 4, 1, out);
         std::fwrite(prompt.data(), 4, prompt.size(), out);
         std::fwrite(&ns, 4, 1, out);
@@ -142,7 +148,8 @@ int main(int argc, char** argv) {
         // then one token per decode
         for (int s = 0; s < N; ++s) {
             const float* lg = llama_get_logits_ith(ctx, -1);
-            const int tok = put_step(out, lg, n_vocab, cont.empty() ? -1 : cont[(size_t) s]);
+            if (!lg) throw std::runtime_error("reference logits are missing");
+            const int tok = put_step(out, lg, n_vocab, cont.empty() ? -1 : cont[(size_t) s], full);
             if (s + 1 == N) break;
             b.n_tokens = 1;
             b.token[0] = tok;
@@ -152,7 +159,8 @@ int main(int argc, char** argv) {
             b.logits[0] = 1;
             if (llama_decode(ctx, b) != 0) throw std::runtime_error("decode failed");
         }
-        std::fclose(out);
+        const bool write_failed = std::ferror(out);
+        if (std::fclose(out) || write_failed) throw std::runtime_error("writing reference logits failed");
         std::fprintf(stderr, "fnx_logref: %d prompt tokens, %d steps (%s, %s)\n", np, N, cont.empty() ? "greedy" : "forced",
                      gpu ? "CUDA" : "CPU");
         llama_batch_free(b);
