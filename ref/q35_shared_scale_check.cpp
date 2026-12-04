@@ -2,8 +2,10 @@
 // against original-column blocks; this program does not load the model.
 #include "q35_shared_scale.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -52,6 +54,8 @@ struct Card {
     Q8KExtremum* extrema = nullptr;
     Q8KExtremum* merged = nullptr;
     Block* q = nullptr;
+    uint8_t* weight = nullptr;
+    float* y = nullptr;
 };
 } // namespace
 
@@ -63,7 +67,8 @@ int main(int argc, char** argv) try {
     read(f, magic, sizeof magic);
     read(f, &rows, 1);
     read(f, &width, 1);
-    if (std::memcmp(magic, "Q8SX", sizeof magic) || rows < 1 || rows > 512 || width != 4096)
+    const bool complete = !std::memcmp(magic, "Q8SP", sizeof magic);
+    if ((!complete && std::memcmp(magic, "Q8SX", sizeof magic)) || rows < 1 || rows > 512 || width != 4096)
         throw std::runtime_error("unexpected Q8_K fixture");
     const int nb = int(width / K), count = int(rows * nb);
     std::vector<uint8_t> owner(width);
@@ -72,8 +77,22 @@ int main(int argc, char** argv) try {
     read(f, owner.data(), owner.size());
     read(f, input.data(), input.size());
     read(f, expected.data(), expected.size());
+    uint32_t cols = 0;
+    std::vector<uint8_t> w;
+    std::vector<float> ref;
+    if (complete) {
+        read(f, &cols, 1);
+        if (cols != 2048) throw std::runtime_error("unexpected output projection width");
+        w.resize(cols * nb * 144);
+        ref.resize(cols * rows);
+        read(f, w.data(), w.size());
+        read(f, ref.data(), ref.size());
+    }
     if (f.peek() != EOF) throw std::runtime_error("unexpected trailing bytes");
     for (auto v : owner) if (v >= C) throw std::runtime_error("invalid ownership");
+    if (complete)
+        for (uint32_t i = 0; i < width; ++i)
+            if (owner[i] != owner[i / K * K]) throw std::runtime_error("fixture splits a complete block");
 
     int n_gpu = 0;
     ck(cudaGetDeviceCount(&n_gpu));
@@ -111,6 +130,13 @@ int main(int argc, char** argv) try {
         upload(a.x, input);
         upload(a.local, mask);
         upload(a.peers, sources);
+        if (complete) {
+            // Use the same original-row blocks as the full CPU dot. Zeros
+            // mask inactive blocks here; deployment would pack just its own.
+            a.weight = alloc<uint8_t>(w.size());
+            a.y = alloc<float>(ref.size());
+            upload(a.weight, w);
+        }
     }
 
     auto run = [&](int n, int reps, bool peer) {
@@ -144,7 +170,7 @@ int main(int argc, char** argv) try {
         return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / reps;
     };
 
-    run(count, 1, true);
+    run(count, 1, !complete);
     std::vector<Block> local(count);
     for (int c = 0; c < C; ++c) {
         ck(cudaSetDevice(c));
@@ -152,7 +178,10 @@ int main(int argc, char** argv) try {
         for (int i = 0; i < count; ++i) {
             const auto& b = local[i];
             const auto& want = expected[i];
-            if (std::memcmp(&b.scale, &want.scale, sizeof(float)))
+            const bool has_block = owner[(i % nb) * K] == c;
+            const float zero = 0.f;
+            const float* ref_scale = complete && !has_block ? &zero : &want.scale;
+            if (std::memcmp(&b.scale, ref_scale, sizeof(float)))
                 throw std::runtime_error("Q8_K F32 scale bytes differ");
             for (int s = 0; s < K / 16; ++s) {
                 int sum = 0;
@@ -166,11 +195,37 @@ int main(int argc, char** argv) try {
         }
     }
     std::printf("exact canonical Q8_K scales, owned codes, and masked sums: %u rows, %d cards\n", rows, C);
+    if (complete) {
+        std::vector<double> combined(ref.size());
+        std::vector<float> branch(ref.size());
+        for (int c = 0; c < C; ++c) {
+            ck(cudaSetDevice(c));
+            auto& a = cards[c];
+            ck(q35_project_q8k_native(a.weight, a.q, a.y, nb, cols, rows, true, a.stream));
+            ck(cudaStreamSynchronize(a.stream));
+            ck(cudaMemcpy(branch.data(), a.y, branch.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < branch.size(); ++i) combined[i] += branch[i];
+        }
+        double diff = 0, norm = 0, max = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = combined[i] - ref[i];
+            if (!std::isfinite(d)) throw std::runtime_error("nonfinite block projection");
+            diff += d * d;
+            norm += double(ref[i]) * ref[i];
+            max = std::max(max, std::abs(d));
+        }
+        const double relative = std::sqrt(diff / norm);
+        std::printf("Q4_K projection on original complete blocks: relative L2 %.9g, max abs %.9g\n", relative, max);
+        if (relative > 2e-6 || max > 2e-5)
+            throw std::runtime_error("block projection differs from pinned CPU dot beyond the diagnostic limit");
+    }
     // Dispatch/control overhead is included in both series; not API speed.
-    const double a0 = run(nb, 8, false), b0 = run(nb, 8, true);
-    (void) a0; (void) b0;
-    const double a1 = run(nb, 200, false), b1 = run(nb, 200, true), a2 = run(nb, 200, false);
-    std::printf("single-row host-wall us, local %.3f peer %.3f local-repeat %.3f (200 each)\n", a1, b1, a2);
+    if (!complete) {
+        run(nb, 8, false);
+        run(nb, 8, true);
+        const double a1 = run(nb, 200, false), b1 = run(nb, 200, true), a2 = run(nb, 200, false);
+        std::printf("single-row host-wall us, local %.3f peer %.3f local-repeat %.3f (200 each)\n", a1, b1, a2);
+    }
     for (int c = 0; c < C; ++c) {
         ck(cudaSetDevice(c));
         auto& a = cards[c];
@@ -182,6 +237,8 @@ int main(int argc, char** argv) try {
         ck(cudaFree(a.extrema));
         ck(cudaFree(a.merged));
         ck(cudaFree(a.q));
+        if (a.weight) ck(cudaFree(a.weight));
+        if (a.y) ck(cudaFree(a.y));
     }
     return 0;
 } catch (const std::exception& e) {

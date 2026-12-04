@@ -735,6 +735,12 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 }
 #endif
 
+#if FNX_35B
+static const q35::Split& q35_trunk_split() {
+    return env_flag("FNX_Q35_REC_WHOLE_K") ? q35::whole_k_blocks : q35::balanced;
+}
+#endif
+
 // The tensors come from st: group l is layer l's, group NL the output head's (stage_groups); each group is given back
 // once this card is through with it.
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
@@ -744,7 +750,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     Up up{c, store};
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
 #if FNX_35B
-    const auto q35_plan = q35::card_plan(q35::balanced, c.dev);
+    const auto q35_plan = q35::card_plan(q35_trunk_split(), c.dev);
 #endif
     // recurrent channel lists: q, k for this card's key heads; v for its value heads (s * NKH + k)
     std::vector<int> qch, kch, vch, vblocks;
@@ -1178,6 +1184,8 @@ void throw_card_errors(const std::vector<std::string>& errs) {
 
 #if FNX_35B
 Mtp::Mtp(const Model& m, const std::string& file, const std::string& vocab_file) : g(file) {
+    if (&q35_trunk_split() != &q35::balanced)
+        throw std::runtime_error("35b: the complete recurrent K-block diagnostic is MTP-off only");
     if (!vocab_file.empty()) throw std::runtime_error("35b: native MTP uses the full vocabulary; no --draft-vocab");
     q35::check_q4(g, q35::Model::mtp);
     for (const char* key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.padding_token_id"})
@@ -1341,9 +1349,12 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
 Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
 #if FNX_35B
     q35::check_q4(g, q35::Model::trunk);
-    for (int c = 0; c < NCARD; ++c) (void) q35::card_plan(q35::balanced, c);
     if (!env_flag("FNX_35B_TRIAL") || how != Load::PLAIN)
         throw std::runtime_error("35b: use FNX_35B_TRIAL=1 for an isolated, plain accelerator trial");
+    const auto& q35_split = q35_trunk_split();
+    for (int c = 0; c < NCARD; ++c) (void) q35::card_plan(q35_split, c);
+    if (&q35_split != &q35::balanced)
+        std::fprintf(stderr, "35b: complete recurrent K-block diagnostic layout (V heads 12/12/8)\n");
 #else
     if (q35::select(g) != q35::Model::other)
         throw std::runtime_error("35b: this binary does not run the selected 35B input; use the CPU metadata check");
@@ -1488,12 +1499,23 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     int kparts[NCARD][2], ffparts[NCARD][2];
     std::vector<std::vector<int>> vparts(NCARD);
     for (int c = 0; c < NCARD; ++c) {
+#if FNX_35B
+        kparts[c][0] = q35_split.key(c).lo;
+        kparts[c][1] = q35_split.key(c).size();
+#else
         kparts[c][0] = khead_first(NCARD, c);
         kparts[c][1] = khead_count(NCARD, c);
+#endif
         ffparts[c][0] = ff_lo(NCARD, c);
         ffparts[c][1] = ff_hi(NCARD, c);
     }
-    for (int v = 0; v < NVH; ++v) vparts[(size_t) vhead_card(NCARD, v)].push_back(v);
+    for (int v = 0; v < NVH; ++v) {
+#if FNX_35B
+        vparts[(size_t) q35_split.value_owner(v)].push_back(v);
+#else
+        vparts[(size_t) vhead_card(NCARD, v)].push_back(v);
+#endif
+    }
     for (int c = 0; c < NCARD; ++c) {
         const std::string slice = "card " + std::to_string(c) + "'s FF slice [" + std::to_string(ffparts[c][0]) + ", " +
                                   std::to_string(ffparts[c][1]) + ")";

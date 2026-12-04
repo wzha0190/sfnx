@@ -2,6 +2,7 @@
 // Kept outside the engine until its byte and timing controls pass in an exclusive window.
 #include "q35_shared_scale.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -18,6 +19,65 @@ struct Block {
     int16_t sum[QK / 16];
 };
 static_assert(sizeof(Block) == 292, "GGML Q8_K interchange layout");
+
+template <bool Q4>
+__global__ void project(const uint8_t* w, const Block* x, float* out, int blocks, int cols) {
+    constexpr int bytes = Q4 ? 144 : 210;
+    const int o = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (o >= cols) return;
+    const int lane = threadIdx.x % 32;
+    const int subgroup = lane / 8;
+    const int group = lane % 8;
+    float lane_sum = 0.f;
+    const auto* input = x + (size_t) blockIdx.y * blocks;
+    const auto* weights = w + (size_t) o * blocks * bytes;
+    for (int base = 0; base < blocks; base += 4) {
+        const int b = base + subgroup;
+        fnx::q35::Q8KDotTerms term{};
+        float d = 0.f, m = 0.f;
+        if (b < blocks) {
+            const auto* p = weights + b * bytes;
+            const auto& a = input[b];
+            const int j = group * 32;
+            const auto* v = reinterpret_cast<const int*>(a.code + j);
+            if constexpr (Q4) {
+                const auto* q = reinterpret_cast<const unsigned*>(p + 16 + group / 2 * 32);
+                int dot = 0;
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    dot = __dp4a(int((q[i] >> (4 * (group % 2))) & 0x0f0f0f0fu), v[i], dot);
+                const auto c = fnx::q35::q4_k_components(p, j);
+                term = {c.scale * dot, c.min * (int(a.sum[2 * group]) + int(a.sum[2 * group + 1]))};
+                d = __half2float(__ushort_as_half(fnx::q35::le16(p))) * a.scale;
+                m = __half2float(__ushort_as_half(fnx::q35::le16(p + 2))) * a.scale;
+            } else {
+                int dot[2] = {};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    unsigned q = 0;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const auto c = fnx::q35::q6_k_components(p, j + i * 4 + k);
+                        q |= (unsigned(c.code) & 255u) << (8 * k);
+                    }
+                    dot[i / 4] = __dp4a(int(q), v[i], dot[i / 4]);
+                }
+                term.product = int(int8_t(p[192 + 2 * group])) * dot[0] + int(int8_t(p[193 + 2 * group])) * dot[1];
+                d = __half2float(__ushort_as_half(fnx::q35::le16(p + 208))) * a.scale;
+            }
+        }
+#pragma unroll
+        for (int step = 4; step > 0; step /= 2) {
+            term.product += __shfl_xor_sync(0xffffffff, term.product, step, 8);
+            term.offset += __shfl_xor_sync(0xffffffff, term.offset, step, 8);
+        }
+        if (group == 0)
+            lane_sum += __fsub_rn(__fmul_rn(d, float(term.product)), __fmul_rn(m, float(term.offset)));
+    }
+    lane_sum += __shfl_xor_sync(0xffffffff, lane_sum, 16);
+    lane_sum += __shfl_xor_sync(0xffffffff, lane_sum, 8);
+    if (lane == 0) out[(size_t) blockIdx.y * cols + o] = lane_sum;
+}
 
 __device__ Q8KExtremum warp_max(Q8KExtremum e) {
     for (int d = 16; d > 0; d /= 2) {
@@ -102,5 +162,15 @@ extern "C" cudaError_t q35_quantize_q8k_masked(const float* x, const uint8_t* ow
     if (!x || !owned || !combined || !out || block_count <= 0 || blocks_per_row <= 0 ||
             block_count % blocks_per_row) return cudaErrorInvalidValue;
     quantize<<<block_count, QK, 0, stream>>>(x, owned, combined, static_cast<Block*>(out), blocks_per_row);
+    return cudaGetLastError();
+}
+
+extern "C" cudaError_t q35_project_q8k_native(const uint8_t* weights, const void* packed, float* output,
+                                             int blocks, int cols, int rows, bool q4, cudaStream_t stream) {
+    if (!weights || !packed || !output || blocks <= 0 || cols <= 0 || rows <= 0 || rows > 512)
+        return cudaErrorInvalidValue;
+    const dim3 grid((cols + 7) / 8, rows);
+    if (q4) project<true><<<grid, 256, 0, stream>>>(weights, static_cast<const Block*>(packed), output, blocks, cols);
+    else project<false><<<grid, 256, 0, stream>>>(weights, static_cast<const Block*>(packed), output, blocks, cols);
     return cudaGetLastError();
 }

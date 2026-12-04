@@ -9,3 +9,5 @@ extern "C" cudaError_t q35_combine_q8k_extrema(const fnx::q35::Q8KExtremum*, con
                                              int, int, cudaStream_t);
 extern "C" cudaError_t q35_quantize_q8k_masked(const float*, const uint8_t*, const fnx::q35::Q8KExtremum*,
                                              void*, int, int, cudaStream_t);
+extern "C" cudaError_t q35_project_q8k_native(const uint8_t*, const void*, float*,
+                                             int, int, int, bool, cudaStream_t);
