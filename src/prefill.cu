@@ -329,6 +329,9 @@ struct Engine::Pf {
     float *R, *xf, *rs, *lo32, *up32, *mixed, *bo_a, *bo_f, *inj_a, *inj_f;
     __half* lo16;
     void* xq;                         // mixed as q8_1 (with a twin), for the experts through the decode kernels
+#if FNX_35B
+    void* ff_xq;                      // padded SwiGLU rows in original K-block coordinates
+#endif
     uint16_t* h16;                    // the experts' swiglu rows as f16, for the tensor-core down product
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
     float *logits, *topw, *gu, *part, *shg;
@@ -735,14 +738,15 @@ void Engine::prefill_alloc() {
         p->inj_a = palloc<float>((size_t) pf_c_ * HC);
         p->inj_f = palloc<float>((size_t) pf_c_ * HC);
         p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
-#if FNX_35B
-        if (p->moe_q8) throw std::runtime_error("35b: prefill expert down requires the MMA path");
-#endif
         if (p->moe_q8) {
             p->xq = palloc<uint8_t>((size_t) pf_c_ * q8_1_bytes(N));
+#if FNX_35B
+            p->ff_xq = palloc<uint8_t>((size_t) pf_c_ * TOPK * q8_1_bytes(w.ff_pack_cols));
+#else
             q8_twin(p->xq, (size_t) pf_c_ * q8_1_bytes(N), palloc<int8_t>((size_t) pf_c_ * N), palloc<float>((size_t) pf_c_ * N / 32));
             const void* q = p->xq;
             own([q] { q8_untwin(q); });
+#endif
         }
         p->logits = palloc<float>((size_t) pf_c_ * (NEXP + 1));
         p->topw = palloc<float>((size_t) pf_c_ * TOPK);
@@ -1306,7 +1310,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
                 if (p.moe_q8) {
                     moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
+#if FNX_35B
+                    q35_ff_q8_1(p.gu, p.ff_xq, ffs, w.ff_pack_cols, w.ff_pack_at, P, s);
+                    q35_down_q8_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.ff_xq, p.part, s);
+#else
                     moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
+#endif
                 } else {
                     moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
 #if FNX_35B

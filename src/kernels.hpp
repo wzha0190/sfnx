@@ -294,6 +294,9 @@ void moe_gate_up_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs,
 // the same with BigJobs (njobs_cap of them at most)
 void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st);
 void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st);
+#if FNX_35B
+void q35_down_q8_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* hq, float* part, void* st);
+#endif
 // the routed experts on the tensor cores (moe_mma.cuh): gate|up from f16 activation rows [token][N]; down from h16, the
 // f16 swiglu rows [pair][ff] that swiglu_h16 writes from gate|up's output
 void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st);

@@ -2165,6 +2165,21 @@ void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, 
     moe_mm_big(true, A, sa, jobs, njobs, njobs_cap, gu, part, st);
 }
 
+#if FNX_35B
+void q35_down_q8_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* hq, float* part, void* st) {
+    if ((A.n_in != 256 && A.n_in != 512) || A.n_out != N)
+        throw std::runtime_error("35b: prequantized prompt expert down needs whole K blocks");
+    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+    const auto s = (cudaStream_t) st;
+    // BigJob::y already selects the padded Q8_1 row for this token/expert
+    // pair. Use the plain dot, not the fused down kernel's local SwiGLU.
+    if (A.type == T_Q4_K) moe_launch_big<GGML_TYPE_Q4_K>(false, w, jobs, njobs, njobs_cap, hq, part, s);
+    else if (A.type == T_Q6_K) moe_launch_big<GGML_TYPE_Q6_K>(false, w, jobs, njobs, njobs_cap, hq, part, s);
+    else throw std::runtime_error("35b: prequantized prompt expert down needs Q4_K or Q6_K");
+    ck_launch("35b: prequantized prompt expert down");
+}
+#endif
+
 void moe_gate_up_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st) {
     moe_mm(false, A, sa, jobs, njobs, njobs_cap, xq, gu, st, MAXT);
 }
