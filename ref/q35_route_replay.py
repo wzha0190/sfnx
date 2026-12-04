@@ -50,20 +50,25 @@ def main():
     p.add_argument("prompt")
     p.add_argument("evidence", type=Path)
     p.add_argument("--expert-replay", action="store_true", help="also replay the short layer-3 rows that changed experts")
+    p.add_argument("--native", type=Path, help="use a different captured native window on the same token IDs")
+    p.add_argument("--volta-width", type=int, choices=(1, 512), default=1, help="reference mode for the native comparison")
     args = p.parse_args()
     ids = tokens(args.prompt)
     reader = GGUFReader(args.model)
     t = {t.name: t for t in reader.tensors}
     ref = {width: read_ref(args.evidence / f"control-cuda-{width}.bin", ids, width) for width in (1, 512)}
-    n = grouped(args.evidence / "control-native-1.bin")
+    n = grouped(args.native or (args.evidence / "control-native-1.bin"))
+    if n["R0"].shape != ref[args.volta_width]["hc_init"].shape or not np.array_equal(n["R0"], ref[args.volta_width]["hc_init"]):
+        raise ValueError("the native capture did not start from the same embeddings")
     out = {}
     for layer in range(4):
         gate = t[f"blk.{layer}.ffn_gate_inp.weight"]
         router = dequantize(gate.data, gate.tensor_type)
         values = {f"cuda-{width}": (r[f"hc_mixed-{layer}.ffn"], r[f"ffn_out-{layer}"]) for width, r in ref.items()}
-        values["native-1"] = (n[f"ffn_mixed-{layer}"], n[f"ffn_out-{layer}"])
+        tag = "native" if args.native else "native-1"
+        values[tag] = (n[f"ffn_mixed-{layer}"], n[f"ffn_out-{layer}"])
         results = {k: route(xs, router) for k, (xs, _) in values.items()}
-        for a, b in (("cuda-1", "native-1"), ("cuda-512", "cuda-1")):
+        for a, b in ((f"cuda-{args.volta_width}", tag), ("cuda-512", "cuda-1")):
             ref_ids, margins = results[a]
             other_ids, _ = results[b]
             changed = (np.sort(ref_ids, axis=1) != np.sort(other_ids, axis=1)).any(axis=1)
@@ -74,16 +79,20 @@ def main():
                 changed=score(y[changed], z[changed]) if changed.any() else None,
                 changed_ref_margins=margins[changed].tolist(),
             )
-            if args.expert_replay and layer == 3 and a == "cuda-1" and changed.any():
+            if args.expert_replay and b == tag and changed.any():
                 x, _ = values[b]
-                out["expert_replay_layer3"] = {}
+                replay = out[f"expert_replay_layer{layer}"] = {}
+                ref_x, _ = values[a]
                 for quant in ("q8_1", "f16", "f32"):
                     own = replay_experts(t, layer, x[changed], other_ids[changed], quant)
                     forced = replay_experts(t, layer, x[changed], ref_ids[changed], quant)
-                    out["expert_replay_layer3"][quant] = {
+                    ref_own = replay_experts(t, layer, ref_x[changed], ref_ids[changed], quant)
+                    native_pinned = replay_experts(t, layer, ref_x[changed], other_ids[changed], quant)
+                    replay[quant] = {
                         "native_vs_replay": score(z[changed], own),
                         "volta_vs_native_replay": score(y[changed], own),
                         "volta_vs_forced_route_on_native_input": score(y[changed], forced),
+                        "native_ids_on_fixed_volta_input": score(ref_own, native_pinned),
                     }
     print(json.dumps(out, indent=2, allow_nan=False))
 
