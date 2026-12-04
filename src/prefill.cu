@@ -1340,7 +1340,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             });
         }
     }
-    static const bool draft8 = env_flag("FNX_PF_DRAFT8");
+    // Start 35B with the same native draft math in prompt catch-up and decode.
+    // This is a correctness control, not yet the batched MTP prefill path.
+    static const bool draft8 = FNX_35B || env_flag("FNX_PF_DRAFT8");
     if (mtp_ && !draft8)
         for (int j = 0; j < nk; ++j) {
             use(j);
@@ -1386,6 +1388,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         for (int j = 0; j < nk; ++j) {
             use(j);
             const std::vector<int>& tokens = chunks[(size_t) j].tokens;
+#if FNX_35B
+            each([&](int, CardBuf& b, const CardW&, Pf& p) { hc_write(p.R, p.bo_f, p.inj_f, C, b.st); });
+#endif
             for (int r0 = 0; r0 < C; r0 += MAXT) {
                 const int T = std::min(MAXT, C - r0);
                 std::vector<const float*> src;

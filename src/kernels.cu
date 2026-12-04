@@ -2378,6 +2378,27 @@ void rms_norm_rows(const float* x, const float* w, float* y, int rows, int n, fl
     k_rms_norm_rows<<<rows, 1024, 0, (cudaStream_t) st>>>(x, w, y, n, eps);
     ck_launch("rms_norm_rows");
 }
+#if FNX_35B
+__global__ void k_q35_mtp_eh(const float* e, const float* h, const float* wh, float* out, float eps) {
+    __shared__ float sh[32];
+    const int r = blockIdx.x;
+    const float* hr = h + (size_t) r * N;
+    const float* er = e + (size_t) (r / HC) * N;
+    const float* wr = wh + (r % HC) * N;
+    float* eh = out + (size_t) r * (2 * N);
+    float s = 0.f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) s += hr[i] * hr[i];
+    const float inv = rsqrtf(block_sum(s, sh) / (float) N + eps);
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        eh[i] = er[i];
+        eh[N + i] = hr[i] * inv * wr[i];
+    }
+}
+void q35_mtp_eh(const float* e, const float* h, const float* wh, float* out, int T, float eps, void* st) {
+    k_q35_mtp_eh<<<HC * T, 256, 0, (cudaStream_t) st>>>(e, h, wh, out, eps);
+    ck_launch("q35_mtp_eh");
+}
+#endif
 void add_streams(const float* h, const float* e, float* R, int T, void* st) {
     k_add_streams<<<dim3((D + 255) / 256, T), 256, 0, (cudaStream_t) st>>>(h, e, R);
     ck_launch("add_streams");

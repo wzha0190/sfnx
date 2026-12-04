@@ -226,8 +226,11 @@ struct CardW {
 struct MtpCard {
     LayerW L;
     DW fc_emb, fc_hid;                 // every card: [N][N] each
+#if FNX_35B
+    DW eh_proj;                        // native [N][2*N], used per hyper-connection stream
+#endif
     const float* norm_emb = nullptr;   // [N]
-    const float* norm_hid = nullptr;   // [D]: one RMS over the four streams
+    const float* norm_hid = nullptr;   // [D]: four sets of weights; 35B takes RMS per stream
     const float* mix_norm = nullptr;   // the final mixer (no inject)
     Q8S mix_down, mix_up;
     DW head;
@@ -241,8 +244,11 @@ struct Model;
 struct Mtp {
     std::vector<MtpCard> cards;        // one per Model card, on the same devices
     std::vector<int> vocab;            // the draft vocabulary: head row -> token id
+#if FNX_35B
+    Gguf g;                           // draft embeddings belong to the standalone sidecar
+#endif
     // vocab_file: the draft vocabulary (int32 token ids); empty: rt_dir/draft_vocab.bin. The 27B: rt_dir "nextn" (its
-    // layer is the GGUF's), vocab_file required
+    // layer is the GGUF's), vocab_file required. The 35B takes a GGUF path and uses all token IDs.
     Mtp(const Model& m, const std::string& rt_dir, const std::string& vocab_file = "");
     ~Mtp();
     Mtp(const Mtp&) = delete;

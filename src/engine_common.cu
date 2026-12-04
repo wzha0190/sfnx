@@ -1236,8 +1236,16 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     ensure_pages(pos0 + T);
     if (!h_.mtp_emb) throw std::runtime_error("draft: mtp_attach first");
     const auto t0 = std::chrono::steady_clock::now();
-    // the tokens' embeddings (Q8_0 rows of the main table; the token after row t sits at cell pos0 + t + 1)
+#if FNX_35B
+    const Tensor& te = mtp_->g.t("token_embd.weight");
+    for (int t = 0; t < T; ++t) {
+        if (tokens[t] < 0 || tokens[t] >= m_.vocab) throw std::runtime_error("35b draft: expected a text token");
+        q35::q4_k_row(te.data + (size_t) tokens[t] * te.row_bytes(), h_.mtp_emb + (size_t) t * N, N, h2f);
+    }
+#else
+    // the token after row t sits at cell pos0 + t + 1
     for (int t = 0; t < T; ++t) embed_token(tokens[t], pos0 + t + 1, h_.mtp_emb + (size_t) t * N);
+#endif
     h_.mtp_ctl[0] = pos0;
     h_.mtp_ctl[1] = (int) ring_tag();
     // the penalized tokens in each card's slice of the draft vocabulary: {k, indexes, counts}

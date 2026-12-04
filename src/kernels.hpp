@@ -366,6 +366,9 @@ void hc_write(float* R, const float* bo, const float* inj, int T, void* st);
 
 // y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w for rows of n
 void rms_norm_rows(const float* x, const float* w, float* y, int rows, int n, float eps, void* st);
+#if FNX_35B
+void q35_mtp_eh(const float* e, const float* h, const float* wh, float* out, int T, float eps, void* st);
+#endif
 // the draft layer's input: R[t][c] = h[t][c] + e[t] for each of the HC streams (h rows of D, e rows of N)
 void add_streams(const float* h, const float* e, float* R, int T, void* st);
 

@@ -57,6 +57,7 @@ inline void check_q4(const Gguf& g, Model role) {
     need(g.ia(p + "rope.dimension_sections") == std::vector<int64_t>{11, 11, 10, 0}, p + "rope.dimension_sections");
     need(g.s("tokenizer.ggml.model") == "gpt2" && g.s("tokenizer.ggml.pre") == "qwen4", "tokenizer");
     need(g.i("tokenizer.ggml.eos_token_id") == tokenizer_eos, "tokenizer EOS");
+    need(g.tokens().size() == vocab, "tokenizer vocabulary size");
     need(g.i("general.file_type") == 15, "general.file_type (expected Q4_K_M)");
     const int n = layers + (role == Model::mtp);
     const auto recurrent = g.ia(p + "attention.recurrent_layers"), ratios = g.ia(p + "attention.compress_ratios");

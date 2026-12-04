@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <numeric>
 #include <sstream>
 #include <type_traits>
 #include <cmath>
@@ -1175,7 +1176,72 @@ void throw_card_errors(const std::vector<std::string>& errs) {
 }
 }  // namespace
 
-#if FNX_27B
+#if FNX_35B
+Mtp::Mtp(const Model& m, const std::string& file, const std::string& vocab_file) : g(file) {
+    if (!vocab_file.empty()) throw std::runtime_error("35b: native MTP uses the full vocabulary; no --draft-vocab");
+    q35::check_q4(g, q35::Model::mtp);
+    for (const char* key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.padding_token_id"})
+        if (g.i(key) != m.g.i(key)) throw std::runtime_error(std::string("35b MTP: tokenizer mismatch: ") + key);
+    if (g.s("tokenizer.ggml.pre") != m.g.s("tokenizer.ggml.pre") || g.tokens() != m.g.tokens())
+        throw std::runtime_error("35b MTP: tokenizer pre-processing or token IDs mismatch");
+    lock_in_ram(g.t("token_embd.weight"));
+    vocab.resize(m.vocab);
+    std::iota(vocab.begin(), vocab.end(), 0);
+    cards.resize(NCARD);
+    std::vector<std::thread> th;
+    std::vector<std::string> errs(NCARD);
+    for (int c = 0; c < NCARD; ++c)
+        th.emplace_back([&, c] {
+            try {
+                MtpCard& mc = cards[c];
+                const CardW& w = m.cards[c];
+                ck(cudaSetDevice(w.dev), "cudaSetDevice");
+                CardW sink;
+                sink.dev = mc.dev = w.dev;
+                Up up{sink, nullptr, &mc.allocs};
+                const std::string b = "blk." + std::to_string(NL) + ".";
+                const auto t = [&](const std::string& name) -> const Tensor& { return g.t(b + name); };
+                const auto plan = q35::card_plan(q35::balanced, c);
+                LayerW& l = mc.L;
+                for (int h = 0; h < 2; ++h) {
+                    const std::string hc = h == 0 ? "hc_attn_" : "hc_ffn_";
+                    l.hc_norm[h] = up.f32(t(hc + "norm.weight"), D);
+                    l.hc_down[h] = up.q35_hc(t(hc + "down_inject.weight"));
+                    l.hc_up[h] = up.q35_hc(t(hc + "up.weight"));
+                    l.hc_inj[h] = const_cast<uint16_t*>(l.hc_down[h].bf16 + (size_t) LR * D);
+                }
+                l.wq = up.rows(t("attn_q.weight"), range(0, NQH * 2 * HD));
+                l.wk = up.rows(t("attn_k.weight"), range(0, NKVH * HD));
+                l.wv = up.rows(t("attn_v.weight"), range(0, NKVH * HD));
+                l.wo = up.q35_cols(t("attn_output.weight"), q35::packed_columns(NQH * HD, HD, range(w.q0 * HD, (w.q0 + w.nq) * HD)));
+                l.q_norm = up.f32(t("attn_q_norm.weight"), HD);
+                l.k_norm = up.f32(t("attn_k_norm.weight"), HD);
+                l.idx_wq = up.bf16(t("indexer.q_proj.weight"));
+                l.idx_wk = up.bf16(t("indexer.k_proj.weight"));
+                l.idx_qn = up.f32(t("indexer.q_norm.weight"), QSA_KEY);
+                l.idx_kn = up.f32(t("indexer.k_norm.weight"), QSA_KEY);
+                l.router = up.f32_cat(t("ffn_gate_inp.weight"), t("ffn_gate_inp_shexp.weight"), N);
+                l.gu_e = up.expert_rows2(t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), w.ff0, w.ff1, l.gu_e_stride);
+                l.down_e = up.q35_cols(t("ffn_down_exps.weight"), plan.expert_out);
+                l.down_e.n_out = N;
+                l.down_e_stride = (size_t) N * l.down_e.row_bytes;
+                const auto ff_rows = range(w.ff0, w.ff1);
+                l.sh_gu = up.rows2(t("ffn_gate_shexp.weight"), ff_rows, t("ffn_up_shexp.weight"), ff_rows);
+                l.sh_down = up.q35_cols(t("ffn_down_shexp.weight"), plan.expert_out);
+                mc.eh_proj = up.rows(t("nextn.eh_proj.weight"), range(0, N));
+                mc.norm_emb = up.f32(t("nextn.enorm.weight"), N);
+                mc.norm_hid = up.f32(t("nextn.hnorm.weight"), D);
+                mc.mix_norm = up.f32(t("nextn.hc_head_norm.weight"), D);
+                mc.mix_down = up.q35_hc(t("nextn.hc_head_down.weight"));
+                mc.mix_up = up.q35_hc(t("nextn.hc_head_up.weight"));
+                mc.dv0 = w.v0, mc.dv1 = w.v1;
+                mc.head = up.rows(g.t("output.weight"), range(mc.dv0, mc.dv1));
+            } catch (const std::exception& e) { errs[c] = e.what(); }
+        });
+    for (auto& t : th) t.join();
+    try { throw_card_errors(errs); } catch (...) { free_mtp_cards(cards); throw; }
+}
+#elif FNX_27B
 // the 27B's draft head: this card's rows of output.weight for its share of the draft vocabulary (the layer itself came
 // with the model). dir names where the layer comes from, so a Flash-Next runtime directory in a 27B config fails here
 Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) {

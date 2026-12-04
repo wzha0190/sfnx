@@ -1289,10 +1289,14 @@ void Engine::mtp_attach(const Mtp& mtp) {
         ck(cudaSetDevice(b.dev), "set");
         b.mtp_emb = dalloc<float>((size_t) MAXT * N);
         b.mtp_en = dalloc<float>((size_t) MAXT * N);
-        b.mtp_e2 = dalloc<float>((size_t) MAXT * N);
         b.mtp_src = dalloc<float>((size_t) MAXT * D);
+#if FNX_35B
+        b.mtp_hn = dalloc<float>((size_t) MAXT * 2 * D);  // concatenated embedding and each normalized stream
+#else
+        b.mtp_e2 = dalloc<float>((size_t) MAXT * N);
         b.mtp_hn = dalloc<float>((size_t) MAXT * D);
         b.mtp_h2 = dalloc<float>((size_t) MAXT * D);
+#endif
         b.mtp_R = dalloc<float>((size_t) MAXT * D);
         b.mtp_kc = b.pool + (size_t) (KVP_SLOTS - 1) * kvp_slot(c);   // the draft layer: the pool's last slot
         b.mtp_vc = b.mtp_kc + kvp_rows_halves(c, kv_q8());
@@ -1330,8 +1334,8 @@ void Engine::mtp_attach(const Mtp& mtp) {
 }
 
 // one draft-layer window of T rows from b.mtp_src (rows of D) and b.mtp_emb (the tokens' embeddings), cells at
-// mtp_ctl[0]: R = fc_hidden(rms(src) w) per stream + fc_embedding(rms(emb) w), then the layer as a main attention
-// layer, then the final mixer and this card's draft head rows
+// mtp_ctl[0]: combine the hidden streams and embeddings, then the layer as a main attention layer,
+// the final mixer and this card's draft head rows
 void Engine::mtp_enqueue(int T) {
     const float eps = m_.eps;
     for (int c = 0; c < NCARD; ++c) {
@@ -1341,6 +1345,14 @@ void Engine::mtp_enqueue(int T) {
         const LayerW& L = mc.L;
         ck(cudaSetDevice(b.dev), "set");
         rms_norm_rows(b.mtp_emb, mc.norm_emb, b.mtp_en, T, N, eps, b.st);
+#if FNX_35B
+        q35_mtp_eh(b.mtp_en, b.mtp_src, mc.norm_hid, b.mtp_hn, T, eps, b.st);
+        for (int r0 = 0; r0 < HC * T; r0 += MAXT) {
+            const int n = std::min(MAXT, HC * T - r0);
+            quantize_q8_1(b.mtp_hn + (size_t) r0 * 2 * N, b.xq, 2 * N, n, b.st);
+            dense(mc.eh_proj, b.xq, b.mtp_R + (size_t) r0 * N, b, n);
+        }
+#else
         quantize_q8_1(b.mtp_en, b.xq, N, T, b.st);
         dense(mc.fc_emb, b.xq, b.mtp_e2, b, T);
         rms_norm_rows(b.mtp_src, mc.norm_hid, b.mtp_hn, T, D, eps, b.st);
@@ -1349,6 +1361,7 @@ void Engine::mtp_enqueue(int T) {
             q8s_gemv(mc.fc_hid.s, N, N, (const uint8_t*) b.xq + (size_t) r0 * q8_1_bytes(N), b.mtp_h2 + (size_t) r0 * N, N,
                      std::min(MAXT, HC * T - r0), b.st);
         add_streams(b.mtp_h2, b.mtp_e2, b.mtp_R, T, b.st);
+#endif
         hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T,
                 b.st, b.xq);
         attention(T, b, w, L, b.mtp_kc, b.mtp_vc, b.mtp_ctl, b.mtp_qsa_ring, b.mtp_qsa_pooled, 128);
