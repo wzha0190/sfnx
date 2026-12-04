@@ -2,10 +2,19 @@ import unittest
 
 import numpy as np
 
-from q35_prefill_trace import BUDGET, CARDS, POOL, expert_cutoff, qsa_check
+from q35_prefill_trace import BUDGET, CARDS, POOL, expert_cutoff, qsa_check, ring_check
 
 
 class PrefillTraceTest(unittest.TestCase):
+    def test_ring_tracks_chunk_dependent_association(self):
+        pos = 100
+        trace = {(pos, 0, f"gdn_local{c}"): np.array([x], dtype=np.float32)
+                 for c, x in enumerate((1.e8, -1.e8, 1.))}
+        trace[pos, 0, "gdn_sum"] = np.array([1.], dtype=np.float32)
+        np.testing.assert_array_equal(ring_check(trace, pos, False), [1.])
+        with self.assertRaisesRegex(ValueError, "observed shard"):
+            ring_check(trace, pos, True)
+
     def test_cutoff_ignores_shared_and_breaks_ties_by_id(self):
         chosen, margin = expert_cutoff(np.array([0.] * 256 + [100.]))
         self.assertEqual(chosen, set(range(8)))

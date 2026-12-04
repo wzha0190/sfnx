@@ -57,6 +57,23 @@ def qsa_check(trace, pos):
     return set(chosen), margin
 
 
+def ring_check(trace, pos, split):
+    stop = 3692
+    if split and pos < 257:
+        start, count = 0, 257
+    else:
+        origin = 257 if split else 0
+        start = origin + (pos - origin) // 512 * 512
+        count = min(stop - start, 512)
+    r = pos - start
+    part = next(i for i in range(CARDS) if r < (i + 1) * count // CARDS)
+    x = [trace[pos, 0, f"gdn_local{i}"] for i in range(CARDS)]
+    merged = (x[part] + x[(part + 1) % CARDS]) + x[(part + 2) % CARDS]
+    if not np.array_equal(merged, trace[pos, 0, "gdn_sum"]):
+        raise ValueError(f"row {pos}: F32 ring does not match the observed shard addends")
+    return sum(a.astype(np.float64) for a in x)
+
+
 def compare(a, b):
     expected = {(pos, layer, stage) for pos in POSITIONS for layer in range(40)
                 for stage in (STAGES if layer < 39 else STAGES[:1])}
@@ -97,6 +114,8 @@ def compare(a, b):
                 if x.shape != y.shape:
                     raise ValueError(f"row {pos}: layer-0 shard size changed in {stage}")
                 result[pos]["layer0"][stage] = float(np.linalg.norm(x - y) / max(np.linalg.norm(x), 1e-30))
+            x, y = ring_check(a, pos, False), ring_check(b, pos, True)
+            result[pos]["layer0"]["fixed_order_f64_sum"] = float(np.linalg.norm(x - y) / max(np.linalg.norm(x), 1e-30))
         if pos in sparse:
             i, mi = qsa_check(a, pos)
             j, mj = qsa_check(b, pos)
