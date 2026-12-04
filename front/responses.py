@@ -366,20 +366,22 @@ def check_request(req: dict) -> None:
         raise ResponsesError("reasoning must be an object", "reasoning")
 
 
-def template_kwargs(req: dict, shared: dict) -> dict:
+def template_kwargs(req: dict, shared: dict, *, native_qwen4=False) -> dict:
     """The thinking settings, read as on the chat path: Responses' reasoning.effort, and the vLLM extensions clients
     written for vLLM send here too - a flat "reasoning_effort" (which wins) and "chat_template_kwargs"."""
     effort = req.get("reasoning_effort") or (req.get("reasoning") or {}).get("effort")
     if effort is None:
         effort = shared.get("reasoning_effort")      # the Chat settings shared with apps, as on the chat path
     try:
-        kwargs = dict(effort_kwargs(effort))
+        kwargs = dict(effort_kwargs(effort, native_qwen4=native_qwen4))
         ctk = req.get("chat_template_kwargs")
         for k, v in (ctk if isinstance(ctk, dict) else {}).items():
             if k == "enable_thinking" and not v:
                 kwargs = {"enable_thinking": False}
             elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
-                kwargs.update(effort_kwargs(v))
+                kwargs.update(effort_kwargs(v, native_qwen4=native_qwen4))
+            elif native_qwen4 and k == "preserve_thinking":
+                kwargs[k] = v
         return kwargs
     except ValueError as e:
         raise ResponsesError(str(e), "reasoning.effort") from None

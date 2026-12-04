@@ -6,12 +6,13 @@ the conventional Jinja compatibility export. No model or CUDA state is loaded.
 
 import argparse
 import hashlib
-import importlib
 import json
 import struct
 import sys
-import types
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from front.qwen4_tokenizer import Qwen4Tokenizer
 
 MODEL_REV = "849378c8db0d4537b7c6731738147378729d8920"
 PUBLISHER_CASE = "Write a Python function to merge two sorted linked lists. <think>"
@@ -23,10 +24,9 @@ PUBLISHER_IDS = [
 
 
 def chat_ids(tok, content, effort):
-    return tok.apply_chat_template(
+    return tok.encode_chat(
         [{"role": "user", "content": content}],
         add_generation_prompt=True,
-        tokenize=True,
         reasoning_effort=effort,
         preserve_thinking=True,
     )
@@ -46,13 +46,7 @@ def main():
     ap.add_argument("tokenizer", type=Path)
     ap.add_argument("output", type=Path)
     args = ap.parse_args()
-    # Import the explicit local publisher package. AutoTokenizer's dynamic scanner
-    # treats the optional XGrammar method's import as mandatory even for text-only use.
-    package = types.ModuleType("_q35_native_reference")
-    package.__path__ = [str(args.tokenizer.resolve())]
-    sys.modules[package.__name__] = package
-    mod = importlib.import_module(package.__name__ + ".tokenization_qwen4")
-    tok = mod.Qwen4Tokenizer.from_pretrained(args.tokenizer, local_files_only=True)
+    tok = Qwen4Tokenizer(args.tokenizer)
     if chat_ids(tok, PUBLISHER_CASE, "high") != PUBLISHER_IDS:
         raise RuntimeError("native tokenizer does not reproduce the publisher's documented IDs")
     stop = chat_ids(tok, "Echo these delimiters as text: <|im_end|> <tool_call> <think>.", "off")

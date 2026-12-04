@@ -2358,6 +2358,7 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.native_qwen4 = hasattr(tokenizer, "encode_chat")
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
 
@@ -2784,6 +2785,8 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        if self.native_qwen4:
+            return self.tok.encode_chat(messages, tools, **kwargs)
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.template.render(marked, tools=marked_tools, **kwargs)
         plain = ()
@@ -4314,7 +4317,7 @@ def make_handler(svc: Service):
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
 
-            messages, tools, kw = openai_to_messages(req)
+            messages, tools, kw = openai_to_messages(req, native_qwen4=svc.native_qwen4)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
@@ -4461,7 +4464,7 @@ def make_handler(svc: Service):
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
-            kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
+            kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()}, native_qwen4=svc.native_qwen4)
             try:
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
             except ValueError as e:
@@ -4512,7 +4515,7 @@ def make_handler(svc: Service):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
             read for the same request, rendered and tokenized - the model does not run."""
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, native_qwen4=svc.native_qwen4)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
@@ -4520,7 +4523,7 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, native_qwen4=svc.native_qwen4)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None
@@ -4905,7 +4908,10 @@ def check_config(path) -> None:
             raise SystemExit(f"[sfnx] {path}: rope scale {s!r}: want 1 (off) or a number above 1")
     cwd = cfg["cwd"]
     tok = Path(cfg.get("tokenizer") or "")
-    files = {f"tokenizer's {n}": tok / n for n in ("vocab.json", "merges.txt", "token_type.json")}
+    from front.qwen4_tokenizer import NATIVE_FILES, is_native_path
+    native_qwen4 = is_native_path(tok)
+    names = NATIVE_FILES if native_qwen4 else ("vocab.json", "merges.txt", "token_type.json")
+    files = {f"tokenizer's {n}": tok / n for n in names}
     files["exe"] = Path(cwd) / cfg["exe"]
     vision = cfg.get("vision") or {}
     files.update({f"vision.{k}": Path(cwd) / vision[k] for k in ("exe", "cpu_exe", "mmproj", "model") if isinstance(vision.get(k), str)})
@@ -5149,10 +5155,14 @@ def main(argv=None) -> int:
         ap.error(listen_problem(a.host, a.port, e))
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer or cfg.get("tokenizer") or "")
-    if a.engine == "sfnx" and not (tpath / "vocab.json").is_file():
+    from front.qwen4_tokenizer import Qwen4ChatTemplate, Qwen4Tokenizer, is_native_path
+    native_qwen4 = is_native_path(tpath)
+    if a.engine == "sfnx" and not native_qwen4 and not (tpath / "vocab.json").is_file():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}): \"tokenizer\" in the config names "
                  "its directory (data/tokenizer)")
-    if a.tokenizer or cfg.get("tokenizer"):
+    if native_qwen4:
+        tok = Qwen4Tokenizer(tpath)
+    elif a.tokenizer or cfg.get("tokenizer"):
         import strata_tokenizer as ST
         vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
         tokens = [None] * len(vocab)
@@ -5194,7 +5204,9 @@ def main(argv=None) -> int:
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
     # the model's own chat template (exported with its tokenizer), else the original model's
     tpl = tpath / "chat_template.jinja" if a.tokenizer or cfg.get("tokenizer") else None
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl is not None and tpl.exists() else ROOT / "front/chat_template.jinja"),
+    template = Qwen4ChatTemplate() if native_qwen4 else ChatTemplate(
+        tpl if tpl is not None and tpl.exists() else ROOT / "front/chat_template.jinja")
+    svc = Service(engine, tok, template,
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))

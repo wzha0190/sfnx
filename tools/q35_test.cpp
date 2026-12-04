@@ -248,7 +248,9 @@ void pack_test(const Split& split) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 1 && argc != 4) throw std::runtime_error("usage: q35_test [TRUNK_HEADER MTP_HEADER PROJECTOR_HEADER]");
+        const bool full = argc == 3 && std::string(argv[1]) == "--full";
+        if (argc != 1 && argc != 4 && !full)
+            throw std::runtime_error("usage: q35_test [TRUNK_HEADER MTP_HEADER PROJECTOR_HEADER] or --full MODEL.gguf");
         rows_test();
         split_test(balanced);
         split_test(whole_keys);
@@ -256,7 +258,13 @@ int main(int argc, char** argv) {
         quant_rows_test();
         pack_test(balanced);
         pack_test(whole_keys);
-        if (argc == 4) {
+        if (full) {
+            const Gguf g(argv[2]);
+            const auto selected = select(g);
+            if (selected != q35::Model::projector) check_q4(g, selected);
+            for (const auto& kv : g.tensors()) check(kv.second.data && kv.second.nbytes, "full tensor has no mapped extent");
+            std::printf("%s: %zu complete tensor extents checked\n", argv[2], g.tensors().size());
+        } else if (argc == 4) {
             const q35::Model roles[] = {q35::Model::trunk, q35::Model::mtp, q35::Model::projector};
             for (int i = 0; i < 3; ++i) {
                 const Gguf g(argv[i + 1], Gguf::Read::HEADER);
