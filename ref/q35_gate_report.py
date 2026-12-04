@@ -40,10 +40,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("directory", type=Path)
     p.add_argument("--cpu-incremental", action="store_true", help="score only existing upstream CPU incremental controls")
+    p.add_argument("--tag", help="score only existing upstream controls with this tag, e.g. cuda-incremental")
     a = p.parse_args()
     limits = read_frozen(a.directory, recheck=True)
-    cases = ({name: ("cpu-incremental",) for name in CASES if files(a.directory, name, ("cpu-incremental",))[0].exists()}
-             if a.cpu_incremental else CASES)
+    tag = "cpu-incremental" if a.cpu_incremental else a.tag
+    cases = ({name: (tag,) for name in CASES if files(a.directory, name, (tag,))[0].exists()} if tag else CASES)
     print(json.dumps(examine(a.directory, cases, limits), indent=2))
 
 
