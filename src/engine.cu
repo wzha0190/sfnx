@@ -1096,6 +1096,17 @@ void Engine::enqueue(int T, bool dumps) {
         ++call;
         dd("hc_mixed", l, cb_[0]->mixed, N);
         dd("mixer_out", l, cb_[0]->bo_a, N);
+#if FNX_35B
+        if (dumps && l == 3) {
+            // All cards have already enqueued the attention ring. Copying
+            // any one shard before then would wait for an unsent peer.
+            dd("qsa_qg", l, cb_[0]->qg, NQH * 2 * HD);
+            dd("qsa_k", l, cb_[0]->k, NKVH * HD);
+            dd("qsa_v", l, cb_[0]->v, NKVH * HD);
+            for (int c = 0; c < NCARD; ++c)
+                dump_dev("qsa_gated_card" + std::to_string(c), l, cb_[c]->att, T, m_.cards[c].nq * HD, c);
+        }
+#endif
         // ---- FFN half
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
         ++call;

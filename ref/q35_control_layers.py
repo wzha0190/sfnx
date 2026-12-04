@@ -23,15 +23,20 @@ for layer in (0, 1, 2):
         ("ffn_shexp_gated", N), ("ffn_out", N),
     )})
 ROWS.update({f"l_last-{i}": HC * N for i in (0, 1, 2, 3, 39)})
+QSA = {"hc_mixed-3": N, "Qcur_full-3": 8192, "Qcur_normed-3": 4096, "Kcur_normed-3": 512,
+       "kqv_out-3": 4096, "attn_gated-3": 4096, "attn_output-3": N, "ffn_out-3": N}
 
 
 def read_ref(path, ids, width):
     if tokens(path) != ids:
         raise ValueError(f"{path}: wrong control prompt")
-    out = {k: [] for k in ROWS}
+    widths = ROWS | QSA
+    out = {k: [] for k in widths}
     for name, value in records(path):
         if name in out:
-            out[name].append(value.reshape(-1, ROWS[name]))
+            out[name].append(value.reshape(-1, widths[name]))
+    if not any(out[k] for k in QSA):
+        out = {k: out[k] for k in ROWS}
     result = {}
     for name, values in out.items():
         # The two HC mixes in one layer share the upstream callback name.
@@ -56,6 +61,10 @@ def read_native(path, ids):
         out[f"hc_mixed-{layer}.ffn"] = raw[f"ffn_mixed-{layer}"]
         out[f"linear_attn_out-{layer}"] = raw[f"mixer_out-{layer}"]
         out[f"ffn_out-{layer}"] = raw[f"ffn_out-{layer}"]
+    out["hc_mixed-3.attn"], out["hc_mixed-3.ffn"] = raw["hc_mixed-3"], raw["ffn_mixed-3"]
+    out["attn_output-3"], out["ffn_out-3"] = raw["mixer_out-3"], raw["ffn_out-3"]
+    if "qsa_gated_card0-3" in raw:
+        out["attn_gated-3"] = np.concatenate([raw[f"qsa_gated_card{i}-3"] for i in range(3)], axis=1)
     for layer in (0, 1, 2, 3, 39):
         wide = raw[f"R_pending-{layer}"].astype(np.float64).reshape(-1, HC, N)
         ffn = raw[f"ffn_out-{layer}"].astype(np.float64)

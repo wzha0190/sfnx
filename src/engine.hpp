@@ -301,7 +301,7 @@ private:
         const ExpertCache& ec = m_.cards[0].ec;
         return ec.n_slots && (!arena_cap_ || !ec.arena_full || arena_w_ > arena_base_);
     }
-    void dump_dev(const std::string& name, int layer, const float* p, int T, int n);
+    void dump_dev(const std::string& name, int layer, const float* p, int T, int n, int card = 0);
     void enqueue(int T, bool dumps);
     void enqueue_batch(const std::vector<int>& lanes);   // step()'s window: one row per lane
     void enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts);   // verify_rows()'s

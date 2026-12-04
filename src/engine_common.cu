@@ -346,11 +346,11 @@ void Engine::embed_token(int tok, int cell, float* out) const {
 #endif
 }
 
-void Engine::dump_dev(const std::string& name, int layer, const float* p, int T, int n) {
+void Engine::dump_dev(const std::string& name, int layer, const float* p, int T, int n, int card) {
     if (!dump) return;
     std::vector<float> h((size_t) T * n);
-    ck(cudaSetDevice(cb_[0]->dev), "set");
-    ck(cudaStreamSynchronize(cb_[0]->st), ("dump sync before " + name + " of layer " + std::to_string(layer)).c_str());
+    ck(cudaSetDevice(cb_[card]->dev), "set");
+    ck(cudaStreamSynchronize(cb_[card]->st), ("dump sync before " + name + " of layer " + std::to_string(layer)).c_str());
     ck(cudaMemcpy(h.data(), p, h.size() * 4, cudaMemcpyDeviceToHost), "dump copy");
     dump(name, layer, T, n, h);
 }
