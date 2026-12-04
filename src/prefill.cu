@@ -1277,7 +1277,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             each([&](int, CardBuf& b, const CardW&, Pf& p) {
                 if (p.overlap) ckc(cudaStreamWaitEvent(b.st, p.ev_ra[j], 0), "attention sum");
             });
-            if (l == NL - 1) {
+            if (!FNX_35B && l == NL - 1) {
                 // the draft layer's source: R with the last attention write folded in, as a window's FFN-half read leaves it
                 each([&](int, CardBuf& b, const CardW& w, Pf& p) {
                     const LayerW& L = w.L[l];
@@ -1390,7 +1390,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             use(j);
             const std::vector<int>& tokens = chunks[(size_t) j].tokens;
 #if FNX_35B
-            each([&](int, CardBuf& b, const CardW&, Pf& p) { hc_write(p.R, p.bo_f, p.inj_f, C, b.st); });
+            // The native sidecar reads the residual after the trunk's final
+            // FFN, not the input to that FFN. Its producer may use the copy ring.
+            each([&](int, CardBuf& b, const CardW&, Pf& p) {
+                if (p.overlap) ckc(cudaStreamWaitEvent(b.st, p.ev_rf[j], 0), "draft final FFN sum");
+                hc_write(p.R, p.bo_f, p.inj_f, C, b.st);
+            });
 #endif
             for (int r0 = 0; r0 < C; r0 += MAXT) {
                 const int T = std::min(MAXT, C - r0);
