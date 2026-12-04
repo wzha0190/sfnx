@@ -8,6 +8,7 @@ import numpy as np
 from gguf import GGUFReader, dequantize
 
 from q35_control_layers import read_ref
+from q35_gdn_precision import cast, sigmoid
 from q35_layer_cmp import grouped, score
 from refio import tokens
 
@@ -21,11 +22,34 @@ def route(x, router):
     return top, margin
 
 
+def replay_experts(tensors, layer, x, indices, quant):
+    def w(name, expert=None):
+        t = tensors[f"blk.{layer}.ffn_{name}.weight"]
+        return dequantize(t.data if expert is None else t.data[expert], t.tensor_type)
+
+    def forward(x, name, expert=None):
+        g = x @ w(f"gate_{name}", expert).T
+        u = x @ w(f"up_{name}", expert).T
+        return cast(g * sigmoid(g) * u, quant) @ w(f"down_{name}", expert).T
+
+    weights = np.take_along_axis(x @ w("gate_inp").T, indices, axis=1)
+    weights = np.exp(weights - weights[:, :1])
+    weights /= weights.sum(axis=1, keepdims=True)
+    h = cast(x, quant)
+    shared_gate = (x @ w("gate_inp_shexp").reshape(-1)).reshape(-1, 1)
+    y = forward(h, "shexp") * sigmoid(shared_gate)
+    for expert in np.unique(indices):
+        positions, slot = np.nonzero(indices == expert)
+        y[positions] += forward(h[positions], "exps", expert) * weights[positions, slot, None]
+    return y
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("model")
     p.add_argument("prompt")
     p.add_argument("evidence", type=Path)
+    p.add_argument("--expert-replay", action="store_true", help="also replay the short layer-3 rows that changed experts")
     args = p.parse_args()
     ids = tokens(args.prompt)
     reader = GGUFReader(args.model)
@@ -50,6 +74,17 @@ def main():
                 changed=score(y[changed], z[changed]) if changed.any() else None,
                 changed_ref_margins=margins[changed].tolist(),
             )
+            if args.expert_replay and layer == 3 and a == "cuda-1" and changed.any():
+                x, _ = values[b]
+                out["expert_replay_layer3"] = {}
+                for quant in ("q8_1", "f16", "f32"):
+                    own = replay_experts(t, layer, x[changed], other_ids[changed], quant)
+                    forced = replay_experts(t, layer, x[changed], ref_ids[changed], quant)
+                    out["expert_replay_layer3"][quant] = {
+                        "native_vs_replay": score(z[changed], own),
+                        "volta_vs_native_replay": score(y[changed], own),
+                        "volta_vs_forced_route_on_native_input": score(y[changed], forced),
+                    }
     print(json.dumps(out, indent=2, allow_nan=False))
 
 
