@@ -1,7 +1,7 @@
 #include "model.hpp"
 #include "card_check.hpp"
 #include "env.hpp"
-#include "q35_gguf.hpp"
+#include "q35_load.hpp"
 #include "rope_gguf.hpp"
 
 #include "store.hpp"
@@ -1189,6 +1189,7 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
 Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
 #if FNX_35B
     q35::check_q4(g, q35::Model::trunk);
+    for (int c = 0; c < NCARD; ++c) (void) q35::card_plan(q35::balanced, c);
     throw std::runtime_error("35b: metadata passed, but accelerator loading is not enabled");
 #else
     if (q35::select(g) != q35::Model::other)

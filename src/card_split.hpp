@@ -104,8 +104,9 @@ static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_
 #endif
 #if FNX_35B
 constexpr int Q_CARD_CAP = q35::query_capacity;
+constexpr int Q_CARD_1 = q35::balanced.q[1], Q_CARD_2 = q35::balanced.q[2];
 FNX_SPLIT_HD constexpr int qhead_first(int c) {
-    return c == 0 ? 0 : c == 1 ? q35::balanced.q[1] : c == 2 ? q35::balanced.q[2] : NQH;
+    return c == 0 ? 0 : c == 1 ? Q_CARD_1 : c == 2 ? Q_CARD_2 : NQH;
 }
 FNX_SPLIT_HD constexpr int qhead_owner(int h) { return h < qhead_first(1) ? 0 : h < qhead_first(2) ? 1 : 2; }
 #else

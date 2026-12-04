@@ -1,5 +1,6 @@
 // CPU geometry/reduction checks; optionally validate publisher GGUF headers without loading weights.
 #include "../src/q35_gguf.hpp"
+#include "../src/q35_load.hpp"
 #include "../src/model.hpp"
 #include "../src/q35_rows.hpp"
 
@@ -194,6 +195,51 @@ void quant_rows_test() {
                 check(got4[b * 256 + g * 32 + i] == expected, "Q4_K dequant");
             }
 }
+
+void pack_test(const Split& split) {
+    // Two output rows per tensor so a wrong GGUF row stride cannot pass by reading row zero.
+    for (auto type : {T_Q4_K, T_Q6_K}) {
+        const TypeInfo ti = type_info(type);
+        Tensor t;
+        t.type = type;
+        t.ne[0] = value_heads * rec_dim;
+        t.ne[1] = 2;
+        std::vector<uint8_t> raw(t.row_bytes() * t.nrows());
+        for (size_t i = 0; i < raw.size(); ++i) raw[i] = (uint8_t) (i * 109u + i / 127u);
+        t.data = raw.data();
+        std::vector<int> ownership(t.ne[0]);
+        for (int c = 0; c < cards; ++c) {
+            const CardPlan plan = card_plan(split, c);
+            const PackedColumns& p = plan.recurrent_out;
+            const int nk = split.key(c).size(), nv = split.values(c).size();
+            const int conv_ch = (2 * nk + nv) * rec_dim;
+            check((int) plan.recurrent.qkvz.size() == conv_ch + nv * rec_dim &&
+                  (int) plan.recurrent.conv.size() == conv_ch && (int) p.local_at.size() == nv * rec_dim,
+                  "fused projection width");
+            for (int j = 0; j < nv; ++j) {
+                const int h = split.value_id(c, j);
+                check(plan.recurrent.alpha_beta[j] == alpha_row(h) && plan.recurrent.alpha_beta[nv + j] == beta_row(h),
+                      "fused alpha/beta gather");
+                check(plan.recurrent.conv[(2 * nk + j) * rec_dim] == v_row(h) &&
+                      plan.recurrent.qkvz[conv_ch + j * rec_dim] == z_row(h), "fused V/Z gather");
+                for (int k = 0; k < rec_dim; ++k) {
+                    const int at = p.local_at[j * rec_dim + k];
+                    const int col = 256 * p.source_blocks.at(at / 256) + at % 256;
+                    check(col == h * rec_dim + k, "down projection gathered the wrong V channel");
+                    ++ownership.at(col);
+                }
+            }
+            std::vector<uint8_t> dest(p.source_blocks.size() * ti.bytes);
+            pack_row(t, p, 1, dest.data());
+            for (size_t b = 0; b < p.source_blocks.size(); ++b) {
+                const size_t off = t.row_bytes() + p.source_blocks[b] * ti.bytes;
+                check(std::memcmp(dest.data() + b * ti.bytes, raw.data() + off, ti.bytes) == 0, "changed quant block bytes");
+            }
+            check(plan.expert_out.padded() == split.ff_blocks(c, 256).size() * 256, "expert padded width");
+        }
+        for (int n : ownership) check(n == 1, "recurrent down overlap or gap");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -204,6 +250,8 @@ int main(int argc, char** argv) {
         split_test(whole_keys);
         ring_test();
         quant_rows_test();
+        pack_test(balanced);
+        pack_test(whole_keys);
         if (argc == 4) {
             const q35::Model roles[] = {q35::Model::trunk, q35::Model::mtp, q35::Model::projector};
             for (int i = 0; i < 3; ++i) {
