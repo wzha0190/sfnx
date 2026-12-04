@@ -508,6 +508,15 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
     const int h0 = g0 - q0, nh = g1 - g0;
     const int len = ((ctx + ATT_SPLITS - 1) / ATT_SPLITS + ATT_CH - 1) / ATT_CH * ATT_CH;
     const int p0 = s * len, p1 = min(ctx, p0 + len);
+    // 2026-11-18: an empty split's consumers read only its marker.
+    // Leave its accumulator untouched and skip the shared-memory setup.
+    if (p0 >= p1) {
+        for (int h = i; h < nh; h += HD) {
+            const size_t slot = ((size_t) t * nq + h0 + h) * ATT_SPLITS + s;
+            mz_out[slot] = AttPart{-INFINITY, 0.f};
+        }
+        return;
+    }
     __shared__ float q[ATT_MAXH][HD];
     __shared__ float kk[ATT_CH][HD + 1];
     __shared__ float e[ATT_MAXH][ATT_CH];
@@ -794,15 +803,28 @@ __device__ __forceinline__ int chi(int k) { return (k + 1) * NP / NCARD; }
 __device__ __forceinline__ float2 add2(float2 a, float2 b) { return make_float2(a.x + b.x, a.y + b.y); }
 
 // this card's addend for element (t, i): x, or the routed experts' weighted rows plus the gated shared row
-__device__ __forceinline__ float ring_x(const float* x, const RingMoe& m, int T, int t, int i) {
-    if (!m.part) return x[(size_t) t * N + i];
-    float s = 0.f;
-#pragma unroll
-    for (int k = 0; k < TOPK; ++k) s = fmaf(m.topw[t * TOPK + k], m.part[((size_t) t * TOPK + k) * N + i], s);
-    return fmaf(sigm(m.logits[(size_t) t * (NEXP + 1) + NEXP]), m.part[((size_t) T * TOPK + t) * N + i], s);
-}
 __device__ __forceinline__ float2 ring_x2(const float* x, const RingMoe& m, int T, int t, int p) {
-    return make_float2(ring_x(x, m, T, t, 2 * p), ring_x(x, m, T, t, 2 * p + 1));
+    // 2026-11-18: use aligned paired reads, without reassociating either sum.
+    static_assert(N == 2 * NP, "ring rows must be whole pairs");
+    if (!m.part) return reinterpret_cast<const float2*>(x)[(size_t) t * NP + p];
+    const float2* values = reinterpret_cast<const float2*>(m.part);
+    float2 sum = make_float2(0.f, 0.f);
+#pragma unroll
+    for (int k = 0; k < TOPK; ++k) {
+        const float wt = m.topw[t * TOPK + k];
+        const float2 v = values[((size_t) t * TOPK + k) * NP + p];
+        sum.x = fmaf(wt, v.x, sum.x);
+        sum.y = fmaf(wt, v.y, sum.y);
+    }
+    const float wt = sigm(m.logits[(size_t) t * (NEXP + 1) + NEXP]);
+    const float2 v = values[((size_t) T * TOPK + t) * NP + p];
+    return make_float2(fmaf(wt, v.x, sum.x), fmaf(wt, v.y, sum.y));
+}
+
+__device__ __forceinline__ float2 ring_local_before_wait(const float* x, const RingMoe& m, int T, int t, int p) {
+    float2 v = ring_x2(x, m, T, t, p);
+    asm volatile("" : "+f"(v.x), "+f"(v.y) : : "memory");
+    return v;
 }
 
 template <bool F32>
@@ -837,16 +859,18 @@ __global__ void k_ring(Ring r, float* x, int T, const unsigned* tagp, int call, 
         const int c = (g + NCARD - s) % NCARD, lo = clo(c), len = chi(c) - lo;
         for (int e = tid; e < T * len; e += n) {
             const int t = e / len, i = e % len;
+            const float2 local = ring_local_before_wait(x, m, T, t, lo + i);
             const float2 a = take(slot(in, s - 1, t, i), tag);
-            put(slot(nin, s, t, i), add2(a, ring_x2(x, m, T, t, lo + i)), tag);
+            put(slot(nin, s, t, i), add2(a, local), tag);
         }
     }
     {   // step NCARD - 1: chunk g+1 with the other cards' parts; add mine: finished. Keep it, send it on
         const int c = (g + 1) % NCARD, lo = clo(c), len = chi(c) - lo;
         for (int e = tid; e < T * len; e += n) {
             const int t = e / len, i = e % len;
+            const float2 local = ring_local_before_wait(x, m, T, t, lo + i);
             const float2 a = take(slot(in, RSTEPS - 1, t, i), tag);
-            const float2 v = add2(a, ring_x2(x, m, T, t, lo + i));
+            const float2 v = add2(a, local);
             put(ag + ((size_t) t * NP + lo + i) * W, v, tag);
             put(nag + ((size_t) t * NP + lo + i) * W, v, tag);
         }
@@ -1053,7 +1077,7 @@ int hc_prepare(float* scratch, int cap) {
 
 void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
              const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch, unsigned* err, int T, void* st,
-             void* q8) {
+             void* q8, int16_t* q4k_sums) {
     HcArgs a{R, bo, inj_prev, w_norm, w_down, w_up, w_inj, eps, mixed, inject, nullptr, nullptr, nullptr, nullptr, nullptr, err,
              (block_q8_1*) q8};
     a.part = scratch;
@@ -1063,6 +1087,7 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
     // the barrier's counter: the last float of a scratch sized for MAXT rows, so it stays put whatever T is
     a.bar = (unsigned*) (scratch + hc_scratch_floats(MAXT) - 1);
     if (q8) twin_of(q8, N, a.tq, a.td);
+    a.q4k_sums = q4k_sums;
     cudaStream_t s = (cudaStream_t) st;
     const bool one = T <= hc1_rows();
     const int grid = hc_grid();
@@ -1233,7 +1258,14 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
         ck_launch("qsa");
         return;
     }
-    k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
+    const int tiles = (max_pools + 255) / 256;
+#if FNX_ARCH == 70 && !FNX_27B && FNX_NCARD == 3
+    static const bool paired = env_flag("FNX_RM400_QSA_PAIRED");
+    if (paired && T > 1)
+        k_idx_score_pair<<<dim3(tiles, (T + 1) / 2), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+    else
+#endif
+        k_idx_score<<<dim3(tiles, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
     k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
     ck_launch("qsa");
 }
@@ -1430,9 +1462,21 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
         ck_launch("ring_sum (chunk)");
         return;
     }
-    const int grid = std::max(4, std::min(T > MAXT ? 240 : 40, (T * NP / NCARD + 255) / 256));
-    if (r.f32) k_ring<true><<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
-    else k_ring<false><<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+    int threads = 256, cap = T > MAXT ? 240 : 40;
+#if FNX_ARCH == 70 && !FNX_27B && FNX_NCARD == 3
+    // 2026-11-18: spread the short graph's independent ring lanes
+    // over more of the V100's SMs; leave the prompt ring alone.
+    if (T <= MAXT) {
+        static const long long requested = env_int("FNX_RM400_RING_THREADS", 256);
+        if (requested != 64 && requested != 128 && requested != 256)
+            throw std::runtime_error("FNX_RM400_RING_THREADS: expected 64, 128, or 256");
+        threads = requested;
+        if (threads != 256) cap = 80;
+    }
+#endif
+    const int grid = std::max(4, std::min(cap, (T * NP / NCARD + threads - 1) / threads));
+    if (r.f32) k_ring<true><<<grid, threads, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+    else k_ring<false><<<grid, threads, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
     ck_launch("ring_sum");
 }
 
@@ -1470,18 +1514,47 @@ void penalize_row(float* row, int n, const int* pen, const float* par, void* st)
 }
 
 namespace {
+template <bool REPLAY>
 __global__ void k_copy_many(const CopyJob* jobs) {
     const CopyJob j = jobs[blockIdx.y];
     float4* d = reinterpret_cast<float4*>(j.dst);
     const float4* s = reinterpret_cast<const float4*>(j.src);
+    if constexpr (REPLAY) {
+        if (j.replay_keep > 1) {
+            const int nv = j.replay_heads;
+            const float* updates = reinterpret_cast<const float*>(s) + (size_t) nv * HS * HS;
+            for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < j.bytes / 16; i += (size_t) gridDim.x * blockDim.x) {
+                static_assert(HS % 4 == 0, "aligned state vectors");
+                const int head = (4 * i) / (HS * HS), row = (4 * i / HS) % HS, col = 4 * i % HS;
+                float4 v = s[i];
+                for (int t = 1; t < j.replay_keep; ++t) {
+                    const float* u = updates + ((size_t) (t - 1) * nv + head) * GDN_UPDATE;
+                    const float decay = u[0], key = u[1 + row];
+                    const float* delta = u + 1 + HS + col;
+                    v.x = gdn_update(v.x, decay, key, delta[0]);
+                    v.y = gdn_update(v.y, decay, key, delta[1]);
+                    v.z = gdn_update(v.z, decay, key, delta[2]);
+                    v.w = gdn_update(v.w, decay, key, delta[3]);
+                }
+                d[i] = v;
+            }
+            return;
+        }
+    }
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < j.bytes / 16; i += (size_t) gridDim.x * blockDim.x) d[i] = s[i];
 }
 }  // namespace
 
 void copy_many(const CopyJob* jobs, int n, void* st) {
     if (n <= 0) return;
-    k_copy_many<<<dim3(8, n), 256, 0, (cudaStream_t) st>>>(jobs);
+    k_copy_many<false><<<dim3(8, n), 256, 0, (cudaStream_t) st>>>(jobs);
     ck_launch("copy_many");
+}
+
+void replay_gdn_many(const CopyJob* jobs, int n, void* st) {
+    if (n <= 0) return;
+    k_copy_many<true><<<dim3(8, n), 256, 0, (cudaStream_t) st>>>(jobs);
+    ck_launch("replay_gdn_many");
 }
 #endif
 
@@ -1738,13 +1811,16 @@ size_t gdn_scratch_floats(int nv) { return (size_t) MAXT * nv * HS + (size_t) nv
 
 void gdn_core(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a, const float* nw,
               float* S, void* yq, const int* ctl, float* scratch, float* snap, float* hsnap, int nk, int nv, const int* vmap, int T,
-              float eps, void* st, float* y32) {
+              float eps, void* st, float* y32, bool first_snapshot, bool compact_snapshot) {
     cudaStream_t s = (cudaStream_t) st;
     block_q8_1* y = (block_q8_1*) yq;
     int8_t* tq;
     float* td;
     twin_of(yq, nv * HS, tq, td);
-#define FNX_GDN(t) k_gdn_core<t><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{})
+    GdnLanes gl{};
+    gl.first_snapshot = first_snapshot;
+    gl.compact_snapshot = compact_snapshot;
+#define FNX_GDN(t) k_gdn_core<t><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, gl)
     switch (T) {
         case 1: FNX_GDN(1); break;
         case 2: FNX_GDN(2); break;
@@ -1899,7 +1975,19 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
     unsigned* counter = (unsigned*) (njobs + 1);
     const ExpertCache none{};
     if (ec && (layer < 0 || layer >= NL || !list)) throw std::runtime_error("router_route: a cache plan needs its layer and list");
-#define FNX_RR(t) k_router_route<t><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su)
+#if FNX_ARCH == 70 && !FNX_27B && FNX_NCARD == 3
+    static const bool fast_winner = env_flag("FNX_RM400_ROUTER_FAST_WINNER");
+#else
+    constexpr bool fast_winner = false;
+#endif
+    auto launch = [&](auto tag) {
+        constexpr int TT = decltype(tag)::value;
+        if (fast_winner)
+            k_router_route<TT, true><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su);
+        else
+            k_router_route<TT><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su);
+    };
+#define FNX_RR(t) launch(std::integral_constant<int, t>{})
     switch (T) {
         case 1: FNX_RR(1); break;
         case 2: FNX_RR(2); break;
@@ -1927,14 +2015,14 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
 #if FNX_KPART == 2
 namespace {
 void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* in, void* out,
-            void* st, int tt = 0) {
+            void* st, int tt = 0, const int16_t* q4k_sums = nullptr) {
     const int T = tt ? tt : njobs_max / TOPK;   // the most rows a job has
     const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
     cudaStream_t s = (cudaStream_t) st;
     switch (A.type) {
         case T_Q4_K:
             if (down) moe_launch<GGML_TYPE_Q4_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
-            else gu_q4k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
+            else gu_q4k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s, {}, q4k_sums);
             break;
         case T_Q5_K: moe_launch<GGML_TYPE_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_Q5_1: moe_launch<GGML_TYPE_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
@@ -1964,9 +2052,9 @@ __global__ void k_swiglu_stacked(const float* gu, block_q8_1* hq, int ffs, int8_
 }  // namespace
 
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
-                 const Q8S* sh_down, int sh_ffs, const float* sh_gu, float* sh_out) {
+                 const Q8S* sh_down, int sh_ffs, const float* sh_gu, float* sh_out, const int16_t* q4k_sums) {
     if (!sh_down) {
-        moe_mm(false, A, sa, jobs, njobs, njobs_max, xq, gu, st);
+        moe_mm(false, A, sa, jobs, njobs, njobs_max, xq, gu, st, 0, q4k_sums);
         return;
     }
     if (A.type != T_Q4_K) throw std::runtime_error("moe_gate_up: the shared expert rides only in the Q4_K experts' launch");
@@ -1975,7 +2063,7 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
     for (int k = 0; k < Q8S_SEGS; ++k) sd.w.q[k] = sh_down->q, sd.w.d[k] = sh_down->d, sd.w.out[k] = sh_out, sd.w.end[k] = N, sd.w.stride[k] = N;
     sd.rows = N, sd.ffs = sh_ffs, sd.gu = sh_gu;
     const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
-    gu_q4k_launch(njobs_max / TOPK, w, jobs, njobs, njobs_max, (const block_q8_1*) xq, gu, (cudaStream_t) st, sd);
+    gu_q4k_launch(njobs_max / TOPK, w, jobs, njobs, njobs_max, (const block_q8_1*) xq, gu, (cudaStream_t) st, sd, q4k_sums);
     ck_launch("moe_gate_up (with the shared expert)");
 }
 namespace {
@@ -2080,6 +2168,12 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
         else if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
 #else
         if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+#endif
+#if FNX_ARCH == 70 && !FNX_27B && FNX_NCARD == 3
+        // 2026-11-18: mid-size recurrent and output projections have
+        // enough CTAs to test reusing each activation across two rows.
+        else if (rows >= 2048 && T >= 3 && T <= 8 && env_flag("FNX_RM400_Q8S_MID_TILE"))
+            q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
 #endif
         else if (rows >= 4096) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
         else q8s_launch<1, SEG>(g, rows, cols, yq, T, s);

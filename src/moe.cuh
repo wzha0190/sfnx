@@ -70,7 +70,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     }
 }
 
-template <int T>
+template <int T, bool FAST_WINNER = false>
 __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __restrict__ W, const float* __restrict__ x,
                                                             float* __restrict__ logits, int* __restrict__ topi,
                                                             float* __restrict__ topw, Job* __restrict__ gu, Job* __restrict__ dn,
@@ -142,11 +142,28 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
 #pragma unroll
             for (int i = 0; i < NEXP / 32; ++i)
                 if (!(taken >> i & 1u) && v[i] > bv) { bv = v[i]; bi = lane + 32 * i; }
+            if constexpr (FAST_WINNER) {
+                // 2026-11-19: the usual unique maximum needs one float
+                // reduction and one indexed exchange, not a pair of
+                // shuffles for each reduction stage.
+                const float mx = wmax(bv);
+                const unsigned same = __ballot_sync(0xffffffffu, bv == mx);
+                int winner = __ffs(same) - 1;
+                if (same & (same - 1u)) {
+                    int id = bv == mx ? bi : NEXP;
 #pragma unroll
-            for (int o = 16; o; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                    for (int o = 16; o; o >>= 1) id = min(id, __shfl_xor_sync(0xffffffffu, id, o));
+                    winner = id & 31;
+                }
+                bv = __shfl_sync(0xffffffffu, bv, winner);
+                bi = __shfl_sync(0xffffffffu, bi, winner);
+            } else {
+#pragma unroll
+                for (int o = 16; o; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
             }
             if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
             if (k == 0) top0 = bv;
@@ -165,7 +182,10 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     // its expert's job (the order of a job's rows does not matter)
     constexpr int P = T * TOPK;
     __shared__ int firstpair[NEXP], slots[NEXP], jobof[NEXP];
-    __shared__ unsigned char first[MAXT * TOPK];
+    // 2026-11-18: compact first picks in pair order using one ballot
+    // per warp, rather than rescanning the preceding pairs per first pick.
+    constexpr int NW = (P + 31) / 32;
+    __shared__ unsigned warp_count[NW];
     for (int x2 = e; x2 < NEXP; x2 += RR_THREADS) {
         firstpair[x2] = P;
         slots[x2] = 0;
@@ -173,11 +193,13 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     __syncthreads();
     if (e < P) atomicMin(&firstpair[ex[e]], e);
     __syncthreads();
-    if (e < P) first[e] = firstpair[ex[e]] == e;
+    const bool first = e < P && firstpair[ex[e]] == e;
+    const unsigned mask = __ballot_sync(0xffffffffu, first);
+    if (lane == 0 && warp < NW) warp_count[warp] = __popc(mask);
     __syncthreads();
-    if (e < P && first[e]) {
-        int j = 0;
-        for (int q = 0; q < e; ++q) j += first[q];
+    if (first) {
+        int j = __popc(mask & ((1u << lane) - 1u));
+        for (int q = 0; q < warp; ++q) j += warp_count[q];
         jobof[ex[e]] = j;
         gu[j].w = dn[j].w = ex[e];
     }
@@ -188,11 +210,12 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
         gu[j].out[s] = dn[j].y[s] = dn[j].out[s] = e;
     }
     __syncthreads();
-    if (e < P && first[e]) gu[jobof[ex[e]]].n = dn[jobof[ex[e]]].n = slots[ex[e]];
+    if (first) gu[jobof[ex[e]]].n = dn[jobof[ex[e]]].n = slots[ex[e]];
     __shared__ int nj;
     if (e == P) {
         int n = 0;
-        for (int q = 0; q < P; ++q) n += first[q];
+#pragma unroll
+        for (int q = 0; q < NW; ++q) n += warp_count[q];
         njobs[0] = nj = n;
         *counter = 0u;
     }

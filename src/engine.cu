@@ -79,6 +79,8 @@ __global__ void ngram_wait_copy_k(const volatile unsigned* flag, const int* ctl,
 }  // namespace
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+    compact_snapshots_ = env_flag("FNX_RM400_COMPACT_SNAPSHOTS");
+    mtp_last_row_only_ = env_flag("FNX_RM400_MTP_LAST_ROW");
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
     for (const char* k : {"FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_SCORE_MIB", "FNX_PF_WINDOWS", "FNX_PF_SCORES",
@@ -199,6 +201,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->part = dalloc<float>((size_t) (P + MAXT) * N);
         b->sh_gu = dalloc<float>((size_t) MAXT * 2 * ffs);
         b->sh_hq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(ffs));
+#if FNX_ARCH == 70 && !FNX_27B && FNX_NCARD == 3
+        if (env_flag("FNX_RM400_PRODUCER_SUMS"))
+            b->q4k_sums = dalloc<int16_t>((size_t) MAXT * (N / 32));
+#endif
         if (!std::getenv("FNX_NO_TWIN")) {
             // the split twins: xq's rows of n <= N columns sit at r q8_1_bytes(n), so r n < P N
             q8_twin(b->xq, (size_t) P * q8_1_bytes(N), dalloc<int8_t>((size_t) P * N), dalloc<float>((size_t) P * N / 32));
@@ -902,15 +908,21 @@ void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
     else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
 }
 
-// an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
-// attention, the output projection into b.bo_a
-void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
-    // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
-    if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
-    qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
-        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
-    if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
+// 2026-11-18: batched windows can use the single-window projection
+// kernels too; all of these projections are independent by input row.
+static bool batch_fused_projections() {
+    static const bool fused = env_int("FNX_RM400_BATCH_FUSED", 0) != 0;
+    return fused;
+}
+
+bool Engine::gdn_project_fused(int T, int nv, CardBuf& b, const LayerW& L) {
+    if (!L.qkvz.s.q || 2 * nv > 160 || L.qkvz.n_out < 4096 || L.qkvz.n_out >= 8192) return false;
+    q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
+    return true;
+}
+
+void Engine::attn_project(int T, CardBuf& b, const LayerW& L, bool fuse) {
+    if (fuse && L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
         L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {   // q, k and v in one launch (compiled for 8192 rows and more)
         const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
         const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
@@ -921,6 +933,17 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         dense(L.wk, b.xq, b.k, b, T);
         dense(L.wv, b.xq, b.v, b, T);
     }
+}
+
+// an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
+// attention, the output projection into b.bo_a
+void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
+                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
+    // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
+    if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+    qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
+        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
+    attn_project(T, b, L, true);
     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
     attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
@@ -932,7 +955,9 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
 // experts, the weighted sum across the cards into b.bo_f
 void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl) {
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
-    hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
+    int16_t* const q4k_sums = L.gu_e.type == T_Q4_K ? b.q4k_sums : nullptr;
+    hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err,
+            T, b.st, b.xq, q4k_sums);
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     const bool sh_in = L.gu_e.type == T_Q4_K && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
@@ -966,8 +991,11 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
         if (live) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
     }
-    if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
-    else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
+    if (sh_in)
+        moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu,
+                    b.part + (size_t) P * N, q4k_sums);
+    else
+        moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr, q4k_sums);
     moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
     if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
     RingMoe m;
@@ -1015,9 +1043,7 @@ void Engine::enqueue(int T, bool dumps) {
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows)
-                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out < 8192) {
-                    q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
-                } else {
+                if (!gdn_project_fused(T, nv, b, L)) {
                     ck(cudaEventRecord(b.fork, b.st), "fork");
                     ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
                     gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st2);
@@ -1026,7 +1052,7 @@ void Engine::enqueue(int T, bool dumps) {
                     ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
                 }
                 gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
-                         b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st);
+                         b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, nullptr, bench_first_snapshot_, compact_snapshots_);
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
             } else {
                 attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
@@ -1085,8 +1111,10 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
             if (!is_attn(l)) {
                 const int nv = w.nv();
-                gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
-                dense(L.qkvz, b.xq, b.qkvz, b, T);
+                if (!batch_fused_projections() || !gdn_project_fused(T, nv, b, L)) {
+                    gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
+                    dense(L.qkvz, b.xq, b.qkvz, b, T);
+                }
                 float** rec = b.lane_gdn[(size_t) T];
                 const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
                 gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st);
@@ -1094,9 +1122,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             } else {
                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-                dense(L.wq, b.xq, b.qg, b, T);
-                dense(L.wk, b.xq, b.k, b, T);
-                dense(L.wv, b.xq, b.v, b, T);
+                attn_project(T, b, L, batch_fused_projections());
                 const int mp = max_ctx_ / 4;
                 for (int r = 0; r < T; ++r) {
                     const LaneDev& LD = b.lanes[(size_t) lanes[r]];
@@ -1166,12 +1192,14 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
             if (!is_attn(l)) {
                 const int nv = w.nv();
-                gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
-                dense(L.qkvz, b.xq, b.qkvz, b, T);
+                if (!batch_fused_projections() || !gdn_project_fused(T, nv, b, L)) {
+                    gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
+                    dense(L.qkvz, b.xq, b.qkvz, b, T);
+                }
                 float** rec = b.lane_gdn[(size_t) T];
                 for (const RowGroup& g : sg.groups) {
                     const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[(size_t) T] + g.s0,
-                                      b.seg_row0[(size_t) T] + g.s0, b.snap[l], b.hsnap[l]};
+                                      b.seg_row0[(size_t) T] + g.s0, b.snap[l], b.hsnap[l], false, compact_snapshots_};
                     gdn_core_segs(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, g.n,
                                   g.count, eps, b.st);
                 }
@@ -1179,9 +1207,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             } else {
                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-                dense(L.wq, b.xq, b.qg, b, T);
-                dense(L.wk, b.xq, b.k, b, T);
-                dense(L.wv, b.xq, b.v, b, T);
+                attn_project(T, b, L, batch_fused_projections());
                 const int mp = max_ctx_ / 4;
                 for (int i = 0; i < nl; ++i) {
                     const LaneDev& LD = b.lanes[(size_t) lanes[i]];
@@ -1304,9 +1330,14 @@ void Engine::mtp_enqueue(int T) {
         const MtpCard& mc = mtp_->cards[c];
         ck(cudaSetDevice(b.dev), "set");
         hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        dense(mc.head, b.xq, b.mtp_logits, b, T);
-        penalize_row(b.mtp_logits + (size_t) (T - 1) * (mc.dv1 - mc.dv0), mc.dv1 - mc.dv0, b.mtp_pen, b.mtp_pen_par, b.st);
-        argmax(b.mtp_logits, mc.dv1 - mc.dv0, T, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);
+        // 2026-11-18: only the last row is consumed; preserve the earlier
+        // layer's K/V writes, but avoid projecting their logits.
+        const int rows = mtp_last_row_only_ ? 1 : T;
+        const void* act = b.xq;
+        if (mtp_last_row_only_) act = (const uint8_t*) b.xq + (size_t) (T - 1) * q8_1_bytes(N);
+        dense(mc.head, act, b.mtp_logits, b, rows);
+        penalize_row(b.mtp_logits + (size_t) (rows - 1) * (mc.dv1 - mc.dv0), mc.dv1 - mc.dv0, b.mtp_pen, b.mtp_pen_par, b.st);
+        argmax(b.mtp_logits, mc.dv1 - mc.dv0, rows, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);
     }
 }
 

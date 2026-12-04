@@ -167,10 +167,15 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
             if (i + w.size() == feed.size()) put_rows(e.last_logits((int) w.size()), vocab, (int) w.size() - 1, (int) w.size());
         }
     // the continuation in windows of T: row r of a window starting at step j gives step j + r + 1
-    for (int j = 0; j + 1 < ns; j += T) {
+    const int requested_keep = (int) fnx::env_int("FNX_RM400_LOGITS_KEEP", T);
+    if (requested_keep < 1 || requested_keep > T) throw std::runtime_error("logits: keep must be in 1..T");
+    for (int j = 0; j + 1 < ns;) {
         std::vector<int> w(cont.begin() + j, cont.begin() + std::min(ns - 1, j + T));
-        e.window(w);
-        put_rows(e.last_logits((int) w.size()), vocab, 0, (int) w.size());
+        const int keep = std::min(requested_keep, (int) w.size());
+        e.verify(w);
+        put_rows(e.last_logits((int) w.size()), vocab, 0, keep);
+        e.commit(keep);
+        j += keep;
     }
     if (std::ferror(out)) {
         std::fclose(out);
@@ -488,7 +493,12 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
             fnx::Session s(e, K, LK, eos);
             fnx::GenStats st;
             s.read(prompt, st);
-            s.generate(n, smp, [](int) {}, nullptr, st);
+            uint64_t fingerprint = 14695981039346656037ull;
+            s.generate(n, smp, [&](int tok) { fingerprint = (fingerprint ^ (uint32_t) tok) * 1099511628211ull; }, nullptr, st);
+            if (fnx::env_flag("FNX_RM400_DECODE_FINGERPRINT"))
+                std::printf("decode fingerprint=%016llx tokens=%d rounds=%d drafts=%ld/%ld\n",
+                            (unsigned long long) fingerprint, st.generated, st.rounds,
+                            st.drafts_accepted, st.drafts_offered);
             return st;
         };
         auto report = [](const std::string& p, const fnx::GenStats& st) {
@@ -1280,6 +1290,10 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     } else if (mode == "bench") {
         if (argc < 6) { std::fprintf(stderr, "bench needs T N\n"); return 2; }
         const int T = std::atoi(argv[4]), n = std::atoi(argv[5]);
+        if (fnx::env_flag("FNX_RM400_FIRST_SNAPSHOT")) e.bench_first_snapshot();
+        const int keep = (int) fnx::env_int("FNX_RM400_BENCH_KEEP", 1);
+        if (keep < 1 || keep > T) throw std::runtime_error("bench: keep must be in 1..T");
+        uint64_t fingerprint = 14695981039346656037ull;
         // FNX_BENCH_CTX=N: the windows at a context of N tokens (the prompt repeated, read through the prompt path)
         if (std::getenv("FNX_BENCH_CTX")) {
             const int nc = (int) fnx::env_int("FNX_BENCH_CTX", 0);
@@ -1288,16 +1302,18 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             e.prefill(ctx);
         }
         std::vector<double> wall, gpu;
+        const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < n; ++i) {
             std::vector<int> w;
-            for (int t = 0; t < T; ++t) w.push_back(toks[(i + t) % toks.size()]);
-            e.verify(w);
+            for (int t = 0; t < T; ++t) w.push_back(toks[((size_t) i * keep + t) % toks.size()]);
+            for (int token : e.verify(w)) fingerprint = (fingerprint ^ (uint32_t) token) * 1099511628211ull;
             if (i > 0) {   // the first window of a T captures its graph
                 wall.push_back(e.last_ms);
                 gpu.push_back(e.last_gpu_ms);
             }
-            e.commit(1);
+            e.commit(keep);
         }
+        const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         auto stats = [](std::vector<double> v, double& med, double& trim) {
             med = median(v);
             std::sort(v.begin(), v.end());
@@ -1311,6 +1327,8 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         stats(gpu, gm, gt);
         std::printf("bench %d windows of %d rows: wall median %.3f trimmed %.3f ms, gpu median %.3f trimmed %.3f ms\n", n - 1, T, wm, wt,
                     gm, gt);
+        std::printf("bench top1 fingerprint=%016llx keep=%d loop %.3f ms/window\n",
+                    (unsigned long long) fingerprint, keep, elapsed / n);
     } else if (mode == "rows") {
         if (argc < 6) { std::fprintf(stderr, "rows needs T N\n"); return 2; }
         const int T = std::atoi(argv[4]), n = std::atoi(argv[5]);

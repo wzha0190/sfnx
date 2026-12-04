@@ -151,6 +151,10 @@ public:
     std::vector<std::vector<int>> held_layouts(const std::vector<int>& lanes) const;
     const std::vector<int>& lane_history(int i) const { return i == cur_ ? history_ : lanes_[(size_t) i].history; }
     int pos() const { return pos_; }
+    // fnx_run bench alone commits exactly one row. Keep row 0's rollback
+    // snapshot but skip all later snapshots to price compact rollback.
+    void bench_first_snapshot() { bench_first_snapshot_ = true; }
+
     int max_ctx() const { return max_ctx_; }
     const std::vector<int>& history() const { return history_; }   // the tokens at positions 0 .. pos() - 1
     // back to an empty sequence: the recurrent states and histories zeroed (K/V, QSA keys and the draft layer's cells
@@ -189,6 +193,9 @@ public:
 private:
     Model& m_;
     int max_ctx_, pos_ = 0;
+    bool bench_first_snapshot_ = false;
+    bool compact_snapshots_ = false;
+    bool mtp_last_row_only_ = false;
     // the rotary's constants, YaRN's included when scaled, set at construction (before any graph capture: they ride
     // into the graphs as kernel arguments). rope_of hands a kernel them with that call's M-RoPE table
     Rope rope_;
@@ -332,6 +339,8 @@ private:
     std::vector<int> draft_index_;   // token -> its index in the draft vocabulary, -1 if not in it (mtp_attach)
     // pieces of a layer, for the main layers and the draft layer
     void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);
+    bool gdn_project_fused(int T, int nv, CardBuf& b, const LayerW& L);
+    void attn_project(int T, CardBuf& b, const LayerW& L, bool fuse);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                    uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
     void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl);

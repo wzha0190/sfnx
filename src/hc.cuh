@@ -14,11 +14,18 @@
 // second-stream branches fork after it). A barrier that waits too long sets bit 4 of err.
 namespace {
 
-// row groups of 96 rows: lo's quantization blocks (32 rows) never straddle two groups
-constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = 96;
+// 2026-11-18: the three-card Flash-Next V100 grid can use the same 80
+// CTAs with smaller, more even down-row groups. Quantization groups are
+// formed later from the completed row-indexed partials, after grid_sync.
+constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL;
+#if FNX_ARCH == 70 && !FNX_27B && FNX_NCARD == 3
+constexpr int H_RPG = 84;
+#else
+constexpr int H_RPG = 96;
+#endif
 constexpr int H_ROWS = LR + HC, H_RG = (H_ROWS + H_RPG - 1) / H_RPG;
-static_assert(H_RPG % 32 == 0, "lo blocks inside a group");
 constexpr int H_TPRD = 8, H_DT = (H_RPG * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
+static_assert(H_RG == 4 && (H_RPG * H_TPRD) % 32 == 0, "four groups of whole down warps");
 // up: 32 columns per block, H_TPRU lanes per column; lane b < LR / 32 takes lo's 32-value block b
 constexpr int H_UPC = 32, H_TPRU = 16, H_UB = LR / 32;
 static_assert(H_BLOCKS * H_UPC == N, "one up block per down block");
@@ -47,6 +54,7 @@ struct HcArgs {
     block_q8_1* q8;      // mixed as q8_1 too, or null
     int8_t* tq = nullptr;   // and its split twin, or null
     float* td = nullptr;
+    int16_t* q4k_sums = nullptr;   // opt-in, one exact code sum per q8_1 block
 };
 
 __device__ __forceinline__ float rprime(const HcArgs& a, int t, int c, int i) {
@@ -170,12 +178,16 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         const int j = t % H_TPRD, row = grp * H_RPG + t / H_TPRD;
         const int nrows = a.w_inj ? H_ROWS : LR;
         const bool live = t / H_TPRD < H_RPG && row < nrows;
-        const int rr = live ? row : 0;
+        // 2026-11-18 experiment: do not load/dot a dummy row in idle warps.
+        // Both boundaries are warp-aligned: live warps still participate
+        // in the same full-mask shuffles as before.
+        static_assert((H_RPG * H_TPRD) % 32 == 0 && (LR * H_TPRD) % 32 == 0 &&
+                          (H_ROWS * H_TPRD) % 32 == 0, "whole down warps");
         // the thread's weights to registers, then one pass per row t (rolled: unrolled over T the kernel is tens of KB
         // of code, fetched cold at every launch)
-        if (rr < LR) {
-            const uint2* w2 = reinterpret_cast<const uint2*>(a.w_down.q + (size_t) rr * D + col0);
-            const uint16_t* wd = a.w_down.d + ((size_t) rr * D + col0) / 32;
+        if (live && row < LR) {
+            const uint2* w2 = reinterpret_cast<const uint2*>(a.w_down.q + (size_t) row * D + col0);
+            const uint16_t* wd = a.w_down.d + ((size_t) row * D + col0) / 32;
             uint2 u[NQ];
             float sc[NQ];
 #pragma unroll
@@ -192,10 +204,10 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                     acc = fmaf(sc[q] * xd[k][ch / 4], (float) dot8i(u[q], *reinterpret_cast<const int2*>(&xq[k][ch * 8])), acc);
                 }
                 for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-                if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
+                if (j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
             }
-        } else {
-            const uint4* w4 = reinterpret_cast<const uint4*>(a.w_inj + (size_t) (rr - LR) * D + col0);
+        } else if (live) {
+            const uint4* w4 = reinterpret_cast<const uint4*>(a.w_inj + (size_t) (row - LR) * D + col0);
             uint4 u[NQ];
 #pragma unroll
             for (int q = 0; q < NQ; ++q) u[q] = __ldg(w4 + q * H_TPRD + j);
@@ -212,7 +224,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                            bf(hh[5]) * x1.y + bf(hh[6]) * x1.z + bf(hh[7]) * x1.w;
                 }
                 for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-                if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
+                if (j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
             }
         }
     }
@@ -371,6 +383,13 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / dq);
         yq.qs[lane] = qv;
         if (lane == 0) yq.ds = make_half2(__float2half(dq), __float2half(sm));
+        if (a.q4k_sums) {
+            int sum = qv;
+#pragma unroll
+            for (int bit = 16; bit; bit >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, bit);
+            if (lane == 0)
+                a.q4k_sums[(size_t) warp * (N / 32) + b] = static_cast<int16_t>(sum);
+        }
         if (a.tq) {
             a.tq[(size_t) warp * N + b * 32 + lane] = qv;
             if (lane == 0) a.td[(size_t) warp * (N / 32) + b] = __half2float(__float2half(dq));

@@ -63,7 +63,7 @@ int hc_prepare(float* scratch, int cap = 0);
 int hc1_rows();   // FNX_HC1: windows of up to this many rows take the read's one-barrier form (read once; throws if bad)
 void hc_read(float* R, const float* bo_prev, const float* inj_prev, const float* w_norm, const Q8S& w_down,
              const Q8S& w_up, const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch, unsigned* err,
-             int T, void* st, void* q8 = nullptr);
+             int T, void* st, void* q8 = nullptr, int16_t* q4k_sums = nullptr);
 // sets the barrier counter in an hc scratch so that it wraps after barriers_left more barriers (2 per read): a test
 // of the wrap (FNX_HC_BAR_WRAP)
 void hc_preset_barrier(float* scratch, unsigned barriers_left);
@@ -90,7 +90,8 @@ void gdn_out_norm(const float* o, const float* z, const float* w, float* y, int 
 size_t gdn_scratch_floats(int nv);
 void gdn_core(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a,
               const float* nw, float* S, void* yq, const int* ctl, float* scratch, float* snap, float* hsnap, int nk, int nv,
-              const int* vmap, int T, float eps, void* st, float* y32 = nullptr);
+              const int* vmap, int T, float eps, void* st, float* y32 = nullptr, bool first_snapshot = false,
+              bool compact_snapshot = false);
 // a batched window's T rows, one row each from a lane of its own: device arrays of row r's lane's state, conv history
 // (this layer's) and ctl. With row0: segments of several rows of one lane, indexed by segment, segment s's rows from
 // window row row0[s] (device), its snapshots (snap and hsnap as gdn_core's, this layer's) from that row on
@@ -101,6 +102,8 @@ struct GdnLanes {
     const int* row0 = nullptr;
     float* snap = nullptr;
     float* hsnap = nullptr;
+    bool first_snapshot = false;
+    bool compact_snapshot = false;
 };
 // gdn_core over those rows at once (qkvz, ab and yq rows by window row; no cut-back snapshots: one row per lane)
 void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
@@ -279,7 +282,8 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
 // gu rows of 2*ffs: [gate | up] (A: per-expert stacked rows, stride sa). sh_down (Q4_K experts only): the shared
 // expert's swiglu of sh_gu ([T][2 * sh_ffs]) and down (N rows) into sh_out (row stride N), in the same launch
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
-                 const Q8S* sh_down = nullptr, int sh_ffs = 0, const float* sh_gu = nullptr, float* sh_out = nullptr);
+                 const Q8S* sh_down = nullptr, int sh_ffs = 0, const float* sh_gu = nullptr, float* sh_out = nullptr,
+                 const int16_t* q4k_sums = nullptr);
 // the same for jobs of up to MAXT rows each, njobs_cap of them at most (the prompt path's)
 void moe_gate_up_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st);
 // the same with BigJobs (njobs_cap of them at most)
@@ -376,8 +380,11 @@ struct CopyJob {
     void* dst;
     const void* src;
     size_t bytes;
+    int replay_keep = 0, replay_heads = 0;  // nonzero for compact recurrent state jobs only
 };
 void copy_many(const CopyJob* jobs, int n, void* st);
+// As copy_many; a tagged state job replays its own accepted prefix.
+void replay_gdn_many(const CopyJob* jobs, int n, void* st);
 
 // argmax over this card's vocab slice: best[t] = (value, index + v0). keys: MAXT words, zeroed once (left at zero).
 // err bit 16: a logit was NaN or inf

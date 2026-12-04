@@ -526,6 +526,8 @@ void Engine::commit(int n) {
     const int T = (int) pending_.size();
     if (T == 0) throw std::runtime_error("commit: no window to commit");
     if (n < 1 || n > T) throw std::runtime_error("commit: keep 1..T rows");
+    if (bench_first_snapshot_ && n > 1 && n < T)
+        throw std::runtime_error("snapshot ceiling diagnostic can only roll back to row 0");
     if (n < T) {
         // the window read history parity tag & 1 and wrote the other: that one becomes the kept count's history. The
         // kept row's states and histories in one copy_many per card (Flash-Next's as cudaMemcpyAsync calls: 73 a card,
@@ -550,7 +552,10 @@ void Engine::commit(int n) {
             int k = 0;
             for (int l = 0; l < NL; ++l) {
                 if (is_attn(l)) continue;
-                jobs[k++] = {b.S[l], b.snap[l] + (size_t) (n - 1) * w.nv() * HS * HS, sbytes};
+                if (compact_snapshots_)
+                    jobs[k++] = {b.S[l], b.snap[l], sbytes, n, w.nv()};
+                else
+                    jobs[k++] = {b.S[l], b.snap[l] + (size_t) (n - 1) * w.nv() * HS * HS, sbytes};
                 jobs[k++] = {b.chist[l] + wrote * hfloats, b.hsnap[l] + (size_t) (n - 1) * hfloats, hfloats * 4};
             }
             k += hist_jobs(jobs + k, b, nullptr, (size_t) (n - 1));
@@ -559,7 +564,8 @@ void Engine::commit(int n) {
                     throw std::runtime_error("commit: a copy not 16-byte aligned");
             ck(cudaMemcpyAsync(b.commit_jobs, jobs, (size_t) k * sizeof(CopyJob), cudaMemcpyHostToDevice, b.st), "commit jobs");
             ck(cudaEventRecord(b.commit_ev, b.st), "commit event");
-            copy_many(b.commit_jobs, k, b.st);
+            if (compact_snapshots_ && n > 1) replay_gdn_many(b.commit_jobs, k, b.st);
+            else copy_many(b.commit_jobs, k, b.st);
         });
     }
     history_.insert(history_.end(), pending_.begin(), pending_.begin() + n);
@@ -1171,7 +1177,13 @@ void Engine::commit_rows(const std::vector<int>& keep) {
                 const size_t at = (size_t) (sg.r0[(size_t) i] + keep[i] - 1);
                 for (int l = 0; l < NL; ++l) {
                     if (is_attn(l)) continue;
-                    jobs[k++] = {LD.S[(size_t) l], b.snap[l] + at * sfloats, sfloats * 4};
+                    // A segment stores its full checkpoint at its first row.
+                    // Compact updates fit in that lane's existing reserved rows.
+                    if (compact_snapshots_)
+                        jobs[k++] = {LD.S[(size_t) l], b.snap[l] + (size_t) sg.r0[(size_t) i] * sfloats,
+                                     sfloats * sizeof(float), keep[i], cw.nv()};
+                    else
+                        jobs[k++] = {LD.S[(size_t) l], b.snap[l] + at * sfloats, sfloats * 4};
                     jobs[k++] = {LD.chist[(size_t) l] + wrote * hfloats, b.hsnap[l] + at * hfloats, hfloats * 4};
                 }
                 k += hist_jobs(jobs + k, b, &LD, at);
@@ -1181,7 +1193,8 @@ void Engine::commit_rows(const std::vector<int>& keep) {
                     throw std::runtime_error("commit_rows: a copy not 16-byte aligned");
             ck(cudaMemcpyAsync(b.rows_commit_jobs, jobs, (size_t) k * sizeof(CopyJob), cudaMemcpyHostToDevice, b.st), "commit_rows jobs");
             ck(cudaEventRecord(b.rows_commit_ev, b.st), "commit_rows event");
-            copy_many(b.rows_commit_jobs, k, b.st);
+            if (compact_snapshots_) replay_gdn_many(b.rows_commit_jobs, k, b.st);
+            else copy_many(b.rows_commit_jobs, k, b.st);
         });
     }
     for (int i = 0; i < nl; ++i) {
@@ -1260,7 +1273,8 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
         ck(cudaEventRecord(b.ev0, b.st), "event");
         ck(cudaGraphLaunch(b.mtp_graphs[T].exec, b.st), "graph launch");
         const MtpCard& mc = mtp_->cards[c];
-        const int nv = mc.dv1 - mc.dv0, last = MTP_HEAD_EVERY_ROW ? T - 1 : 0;   // the last row's head row
+        const int nv = mc.dv1 - mc.dv0;
+        const int last = MTP_HEAD_EVERY_ROW && !mtp_last_row_only_ ? T - 1 : 0;
         if (cands && nv > 0) {   // the last row's logits are penalized already
             ck(cudaMemsetAsync(b.mtp_tk_err, 0, 4, b.st), "draft top err");
             fnx::top_tokens(b.mtp_logits + (size_t) last * nv, nv, 1, mc.dv0, b.mtp_zero, b.mtp_zero, b.mtp_zero, 0, b.mtp_pen_par,

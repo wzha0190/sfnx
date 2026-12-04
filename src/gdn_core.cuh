@@ -14,6 +14,19 @@ namespace {
 
 constexpr int GDN_Q = 4, GDN_QC = HS / GDN_Q, GDN_THREADS = GDN_QC * 4;
 
+// 2026-11-18: each compact update is [decay, key[HS], delta[HS]]
+// for one head and row, following one full checkpoint (row 0).
+constexpr int GDN_UPDATE = 1 + 2 * HS;
+// A compact update fits in one of the original full-state slots, so
+// segment-local writes cannot overwrite another lane's reserved rows.
+static_assert(GDN_UPDATE <= HS * HS, "compact updates must fit inside each segment");
+__device__ __forceinline__ float gdn_update(float prior, float decay, float key, float delta) {
+    // sm_70 CUDA 12.9 upstream SASS rounds key * delta first, then
+    // fuses decay * prior with that product.
+    return fmaf(decay, prior, __fmul_rn(key, delta));
+}
+
+
 template <int T>
 __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restrict__ qkvz, const float* __restrict__ ab,
                                                          float* __restrict__ hist, const float* __restrict__ convw,
@@ -150,13 +163,29 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
         kvd += __shfl_xor_sync(0xffffffffu, kvd, 1);
         kvd += __shfl_xor_sync(0xffffffffu, kvd, 2);
         const float delta = (vs[t][cl] - gv * kvd) * bv;
+        const bool compact_row = gl.compact_snapshot && t > 0 && t < T - 1;
+        if (compact_row) {
+            float* u = snap + (size_t) nv * HS * HS + ((size_t) (t - 1) * nv + lv) * GDN_UPDATE;
+            if (qq == 0) {
+                if (tid == 0) u[0] = gv;
+                u[1 + tid] = xs[1][t][tid % 32][tid / 32];
+            }
+            if (part == 0) u[1 + HS + col] = delta;
+        }
         float at0 = 0.f, at1 = 0.f, at2 = 0.f, at3 = 0.f;
 #pragma unroll
         for (int r = 0; r < 32; r += 4) {
-            s[r] = gv * s[r] + xs[1][t][r][part] * delta;
-            s[r + 1] = gv * s[r + 1] + xs[1][t][r + 1][part] * delta;
-            s[r + 2] = gv * s[r + 2] + xs[1][t][r + 2][part] * delta;
-            s[r + 3] = gv * s[r + 3] + xs[1][t][r + 3][part] * delta;
+            if (gl.compact_snapshot) {
+                s[r] = gdn_update(s[r], gv, xs[1][t][r][part], delta);
+                s[r + 1] = gdn_update(s[r + 1], gv, xs[1][t][r + 1][part], delta);
+                s[r + 2] = gdn_update(s[r + 2], gv, xs[1][t][r + 2][part], delta);
+                s[r + 3] = gdn_update(s[r + 3], gv, xs[1][t][r + 3][part], delta);
+            } else {
+                s[r] = gv * s[r] + xs[1][t][r][part] * delta;
+                s[r + 1] = gv * s[r + 1] + xs[1][t][r + 1][part] * delta;
+                s[r + 2] = gv * s[r + 2] + xs[1][t][r + 2][part] * delta;
+                s[r + 3] = gv * s[r + 3] + xs[1][t][r + 3][part] * delta;
+            }
             at0 += s[r] * xs[0][t][r][part];
             at1 += s[r + 1] * xs[0][t][r + 1][part];
             at2 += s[r + 2] * xs[0][t][r + 2][part];
@@ -166,7 +195,9 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
         at += __shfl_xor_sync(0xffffffffu, at, 1);
         at += __shfl_xor_sync(0xffffffffu, at, 2);
         ov[t] = at * scale;
-        if (t < T - 1) {
+        // 2026-11-18 diagnostic: keep the one rollback point fnx_run bench
+        // actually consumes. The full intermediate values are still computed.
+        if (t < T - 1 && (!(gl.first_snapshot || gl.compact_snapshot) || t == 0)) {
             float* sp = snap + (size_t) t * nv * HS * HS + (st - S);
 #pragma unroll
             for (int r = 0; r < 32; ++r) sp[(size_t) r * HS] = s[r];

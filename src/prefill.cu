@@ -891,29 +891,62 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     // halves of the sets
     const int h0 = (int) history_.size();
     const auto tok_at = [&](int q) -> int { return q < h0 ? history_[q] : tokens[q - h0]; };
-    const size_t nt = tokens.size(), per = (size_t) K * pf_c_;
+    const size_t nt = tokens.size();
+    size_t chunk_rows = pf_c_;   // capacity, unless the lab selects a smaller scheduling unit
+#if FNX_ARCH == 70 && !FNX_27B && FNX_NCARD == 3
+    // 2026-11-19: test the measured 4K knee without making the 16K
+    // workload take smaller chunks or shrinking any scratch buffer.
+    static const bool mid_chunks = env_flag("FNX_RM400_PF_MID_CHUNKS");
+    if (mid_chunks && pos_ == 0 && pf_c_ == 4096 && nt >= 3584 && nt <= 6144) chunk_rows = 2048;
+#endif
+    const size_t per = (size_t) K * chunk_rows;
     // FNX_NGRAM=disk: the first pass's rows are read before anything runs to hide them (~1.6 s for 16,384 rows on this
     // box's NVMe), so the passes start at one chunk and double: a pass hides the next one's reads while those take less
     // than its GPU time (~0.1 ms of reads against ~0.26 ms a row), and a one-chunk pass followed by a whole one did not
     // (2.0 s for the one chunk's 1.06)
-    const size_t first = m_.ple_rows->mode() == PleRows::Mode::DISK ? std::min(per, (size_t) pf_c_) : per;
+    const size_t first = m_.ple_rows->mode() == PleRows::Mode::DISK ? std::min(per, chunk_rows) : per;
     auto chunks_of = [&](size_t i0, int half, size_t span) {
         std::vector<PfChunk> ch;
-        for (size_t i = i0; i < std::min(nt, i0 + span); i += pf_c_) {
-            const size_t e = std::min(nt, i + pf_c_);
+        for (size_t i = i0; i < std::min(nt, i0 + span); i += chunk_rows) {
+            const size_t e = std::min(nt, i + chunk_rows);
             ch.push_back({std::vector<int>(tokens.begin() + i, tokens.begin() + e), e < nt ? tokens[e] : after, half * K + (int) ch.size()});
         }
         return ch;
     };
+    // 2026-11-19: the first pass's RAM rows are on the critical path.
+    // Parallelize only host preparation, with disjoint output ranges and
+    // the same lookup/dequantization routine. The disk gather stays whole.
+    static const bool host_parallel = env_flag("FNX_RM400_PF_HOST_PARALLEL");
+    static const bool host_timing = env_flag("FNX_RM400_PF_HOST_TIMING");
+    const bool ram = m_.ple_rows->mode() == PleRows::Mode::RAM;
     auto embed = [&](size_t i0, const std::vector<PfChunk>& ch) {
         size_t i = i0;
         for (const PfChunk& c : ch) {
-            embed_rows(h0 + (int) i, (int) c.tokens.size(), tok_at, pf_emb_[c.set], pf_ple_[c.set]);
+            const int begin = h0 + (int) i, n = (int) c.tokens.size();
+            float* const emb = pf_emb_[c.set];
+            float* const ple = pf_ple_[c.set];
+            if (host_parallel && ram && i0 == 0 && n >= 256) {
+                const auto prepare = [&](int part) {
+                    const int lo = part * n / 4, hi = (part + 1) * n / 4;
+                    embed_rows(begin + lo, hi - lo, tok_at, emb + (size_t) lo * N, ple + (size_t) lo * N);
+                };
+                // Destroy/join futures before the callable on any exception.
+                std::future<void> workers[3];
+                for (int w = 0; w < 3; ++w) workers[w] = std::async(std::launch::async, prepare, w);
+                prepare(3);
+                for (auto& worker : workers) worker.get();
+            } else {
+                embed_rows(begin, n, tok_at, emb, ple);
+            }
             i += c.tokens.size();
         }
     };
     std::vector<PfChunk> ch = chunks_of(0, 0, first);
+    const auto embed_begin = std::chrono::steady_clock::now();
     embed(0, ch);
+    if (host_timing)
+        std::fprintf(stderr, "prefill host first pass: %zu rows, %.3f ms\n", std::min(nt, first),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - embed_begin).count());
     for (size_t i = 0, k = 0, span = first, grown = 0; i < nt; i += span, span = grown, ++k) {
         grown = std::min(per, 2 * span);
         std::vector<PfChunk> next = chunks_of(i + span, (int) ((k + 1) & 1), grown);
