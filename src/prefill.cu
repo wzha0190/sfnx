@@ -1091,6 +1091,17 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         for (Pf* p : pf_) p->R = p->Rk[j], p->bo_f = p->bofk[j], p->inj_f = p->injfk[j], p->ctl = p->ctlk[j], p->bo_a = p->boak[j],
                           p->inj_a = p->injak[j];
     };
+#if FNX_35B
+    // Compare absolute rows across prompt schedules, including the first
+    // sparse row (2051), without dumping every residual in the prompt.
+    constexpr int trace_pos[] = {0, 255, 256, 257, 258, 2047, 2048, 2050, 2051, 2052, 3691};
+    auto trace = [&](const char* name, int l, int start, const float* x, int n) {
+        if (!dump) return;
+        for (int pos : trace_pos)
+            if (pos >= start && pos < start + C)
+                dump_dev(std::string(name) + "@" + std::to_string(pos), l, x + (size_t) (pos - start) * n, 1, n);
+    };
+#endif
     // with an ExpertCache: the pass's expert tables, each layer's experts not in a slot at stage[l & 1] (as many as
     // fit, in expert order; the rest in place), the others in their slots
     if (staging)
@@ -1216,7 +1227,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     }
                 }
                 pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, p.mixed,
-                           p.inj_a, C, s);
+                            p.inj_a, C, s);
+#if FNX_35B
+                if (c == 0) trace("attn_in", l, pos0[j], p.mixed, N);
+#endif
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
 #if FNX_35B
@@ -1274,7 +1288,28 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         const int r0 = g * AR, Tg = std::min(AR, C - r0);
                         const int* gctl = p.ctl + 2 + 2 * (r0 / MAXT);
                         qsa_select(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
-                                   p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
+                                    p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
+#if FNX_35B
+                        if (dump && l == 3) {
+                            for (int pos : trace_pos) {
+                                const int r = pos - pos0[j], pools = (pos + 1) / 4;
+                                if (r < r0 || r >= r0 + Tg || pools <= QSA_TOP_K / 4) continue;
+                                const auto suffix = "@" + std::to_string(pos);
+                                ckc(cudaStreamSynchronize(s), "trace QSA selection");
+                                int count;
+                                ckc(cudaMemcpy(&count, p.ncells + r, sizeof(count), cudaMemcpyDeviceToHost), "trace QSA count");
+                                if (count < 0 || count > qsa_maxsel()) throw std::runtime_error("trace QSA: invalid count");
+                                std::vector<int> local(count);
+                                if (count)
+                                    ckc(cudaMemcpy(local.data(), p.cells + (size_t) r * qsa_maxsel(), count * sizeof(int),
+                                                   cudaMemcpyDeviceToHost), "trace QSA cells");
+                                std::vector<float> cells(count + 1, (float) count);
+                                std::copy(local.begin(), local.end(), cells.begin() + 1);
+                                dump("qsa_cells" + std::to_string(c) + suffix, l, 1, count + 1, cells);
+                                if (c == 0) dump_dev("qsa_scores" + suffix, l, p.scores + (size_t) (r - r0) * (max_ctx_ / 4), 1, pools);
+                            }
+                        }
+#endif
                         if (!p.attn_dec) continue;
                         attn(p.qg + (size_t) r0 * NQH * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
                              (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),
@@ -1329,10 +1364,14 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (j == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
                 }
                 pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, s);
+#if FNX_35B
+                if (c == 0) trace("ffn_in", l, pos0[j], p.mixed, N);
+#endif
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
                 pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
 #if FNX_35B
+                if (c == 0) trace("router", l, pos0[j], p.logits, NEXP + 1);
                 if (p.q35_mmq) {
                     if (staging) throw std::runtime_error("35b: prompt MMQ requires directly resident experts");
                     q35_mmq_ffn(gu_e, down_e, L.gu_e_stride, L.down_e_stride, p.topi, p.mixed,

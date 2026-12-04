@@ -19,6 +19,7 @@
 #include <array>
 #include <chrono>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <cstdio>
@@ -59,6 +60,16 @@ static double median(std::vector<double> v) {
     if (v.empty()) throw std::runtime_error("median: no values");
     std::sort(v.begin(), v.end());
     return v[v.size() / 2];
+}
+
+static void dump_record(std::FILE* out, const std::string& name, int layer, int T, int n, const std::vector<float>& v) {
+    const std::string full = layer >= 0 ? name + "-" + std::to_string(layer) : name;
+    const uint32_t nl = (uint32_t) full.size(), nd = 2;
+    const int64_t ne[2] = {n, T};
+    if (std::fwrite(&nl, 4, 1, out) != 1 || std::fwrite(full.data(), 1, nl, out) != nl ||
+        std::fwrite(&nd, 4, 1, out) != 1 || std::fwrite(ne, 8, 2, out) != 2 ||
+        std::fwrite(v.data(), 4, v.size(), out) != v.size())
+        throw std::runtime_error("could not write layer dump");
 }
 
 // the reference prompt (through the prompt path when prefill, else in windows of MAXT), then the continuation of
@@ -160,6 +171,18 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
     }
     // the prompt: its last window's last row is step 0. FNX_PREFILL=1: all but its last token through the batched path
     if (prefill) {
+#if FNX_35B
+        const bool tracing = fnx::env_flag("FNX_Q35_PREFILL_TRACE");
+        const std::string trace_path = std::string(out_path) + ".trace.bin";
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> trace_file(nullptr, std::fclose);
+        if (tracing) {
+            trace_file.reset(std::fopen(trace_path.c_str(), "wbx"));
+            if (!trace_file) throw std::runtime_error("could not create " + trace_path);
+            e.dump = [&](const std::string& name, int layer, int rows, int n, const std::vector<float>& v) {
+                dump_record(trace_file.get(), name, layer, rows, n, v);
+            };
+        }
+#endif
         const auto t0 = std::chrono::steady_clock::now();
         auto begin = feed.begin();
         if (split && feed.size() > 258) {
@@ -167,6 +190,12 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
             begin += 257;
         }
         e.prefill(std::vector<int>(begin, feed.end() - 1));
+#if FNX_35B
+        if (tracing) {
+            e.dump = {};   // the last prompt token and the continuation must take the ordinary decode path
+            if (std::fclose(trace_file.release()) != 0) throw std::runtime_error("could not finish " + trace_path);
+        }
+#endif
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "prefill: %zu tokens in %.2f s (%.0f tok/s)\n", feed.size() - 1, s, (feed.size() - 1) / s);
         e.window({feed.back()});
@@ -1268,15 +1297,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         if (!out) { std::perror(argv[4]); return 1; }
         const std::string out_path = argv[4];
         e.dump = [&](const std::string& name, int layer, int T, int n, const std::vector<float>& v) {
-            const std::string full = layer >= 0 ? name + "-" + std::to_string(layer) : name;
-            const uint32_t nl = (uint32_t) full.size(), nd = 2;
-            const int64_t ne[2] = {n, T};
-            std::fwrite(&nl, 4, 1, out);
-            std::fwrite(full.data(), 1, nl, out);
-            std::fwrite(&nd, 4, 1, out);
-            std::fwrite(ne, 8, 2, out);
-            std::fwrite(v.data(), 4, v.size(), out);
-            if (std::ferror(out)) throw std::runtime_error("check: " + out_path + " write failed");
+            dump_record(out, name, layer, T, n, v);
         };
         std::vector<int> next;
         for (size_t i = 0; i < toks.size(); i += W) {
