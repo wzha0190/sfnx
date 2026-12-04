@@ -81,6 +81,9 @@ inline bool is_attn(int l) { return (l + 1) % 4 == 0; }
 struct Q8S {
     int8_t* q = nullptr;
     uint16_t* d = nullptr;
+#if FNX_35B
+    const uint16_t* bf16 = nullptr; // HC matrices only; keep publisher BF16, not a Q8 conversion
+#endif
 };
 
 // device weight slice: raw ggml blocks, row-major over output rows

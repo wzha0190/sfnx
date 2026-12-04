@@ -110,8 +110,12 @@ __device__ __forceinline__ float rs_of(const HcArgs& a, int k, int c) {
 
 // the up part's arrays (after the second barrier) in the down part's xs (done before the first): 16 rows fit 48 KB
 template <int T> struct HcUp {
+#if FNX_35B
+    float lo[T][LR];
+#else
     int8_t lq[T][LR];
     float ld[T][LR / 32];
+#endif
     float rs[T][HC];
     float ms[T][H_UPC];
     float gs[T][HC][H_UPC];
@@ -127,12 +131,18 @@ template <int T, bool ONE, bool WALK>
 __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     static_assert(sizeof(HcUp<T>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
     __shared__ __align__(16) float xs[T][H_SL];
+#if !FNX_35B
     __shared__ __align__(16) int8_t xq[T][H_SL];
     __shared__ float xd[T][H_SL / 32];
+#endif
     __shared__ float red[T][H_DT / 32];
     HcUp<T>& up = *reinterpret_cast<HcUp<T>*>(&xs[0][0]);
+#if FNX_35B
+    auto& lo = up.lo;
+#else
     auto& lq = up.lq;
     auto& ld = up.ld;
+#endif
     auto& rs = up.rs;
     auto& ms = up.ms;
     auto& gs = up.gs;
@@ -170,11 +180,13 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         for (int w = 0; w < H_DT / 32; ++w) v += red[t][w];
         a.ssp[(size_t) t * H_NS + s] = v;
     }
+#if !FNX_35B
     for (int q = warp; q < T * (H_SL / 32); q += H_DT / 32) {
         const int k = q / (H_SL / 32), blk = q % (H_SL / 32);
         q8_block(xs[k][blk * 32 + lane], &xq[k][blk * 32], &xd[k][blk]);
     }
     __syncthreads();
+#endif
     {
         constexpr int NQ = H_SL / 8 / H_TPRD;
         const int j = t % H_TPRD, row = grp * H_RPG + t / H_TPRD;
@@ -187,6 +199,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                           (H_ROWS * H_TPRD) % 32 == 0, "whole down warps");
         // the thread's weights to registers, then one pass per row t (rolled: unrolled over T the kernel is tens of KB
         // of code, fetched cold at every launch)
+#if !FNX_35B
         if (live && row < LR) {
             const uint2* w2 = reinterpret_cast<const uint2*>(a.w_down.q + (size_t) row * D + col0);
             const uint16_t* wd = a.w_down.d + ((size_t) row * D + col0) / 32;
@@ -208,8 +221,14 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                 for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
                 if (j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
             }
-        } else if (live) {
+        } else
+#endif
+        if (live) {
+#if FNX_35B
+            const uint4* w4 = reinterpret_cast<const uint4*>(a.w_down.bf16 + (size_t) row * D + col0);
+#else
             const uint4* w4 = reinterpret_cast<const uint4*>(a.w_inj + (size_t) (row - LR) * D + col0);
+#endif
             uint4 u[NQ];
 #pragma unroll
             for (int q = 0; q < NQ; ++q) u[q] = __ldg(w4 + q * H_TPRD + j);
@@ -235,19 +254,30 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     // block's first share's are in flight through the reduction (nothing reads them before the barrier, so nothing
     // waits for them); a later share's load after the last share's up part
     const int uj = t % H_TPRU, udd = t / H_TPRU;
-    const bool ulive = t < H_UPC * H_TPRU && uj < H_UB;
+    const bool ulive = t < H_UPC * H_TPRU && uj < (FNX_35B ? H_TPRU : H_UB);
     static_assert(H_UPC * H_TPRU < H_DT, "the block's last thread has no up lane (it runs the grid barrier)");
+#if FNX_35B
+    static_assert(LR % H_TPRU == 0 && LR / H_TPRU == 16, "BF16 up load width");
+    uint4 wbf[HC][2] = {};
+#else
     uint4 wq[HC][2] = {};
     uint16_t wsh[HC] = {};
+#endif
     const auto load_up = [&](int vb) {
         if (ulive)
 #pragma unroll
             for (int cc = 0; cc < HC; ++cc) {
                 const size_t urow = (size_t) cc * N + vb * H_UPC + udd;
+#if FNX_35B
+                const uint4* wp = reinterpret_cast<const uint4*>(a.w_up.bf16 + urow * LR + uj * 16);
+                wbf[cc][0] = __ldg(wp);
+                wbf[cc][1] = __ldg(wp + 1);
+#else
                 const uint4* wp = reinterpret_cast<const uint4*>(a.w_up.q + urow * LR + uj * 32);
                 wq[cc][0] = __ldg(wp);
                 wq[cc][1] = __ldg(wp + 1);
                 wsh[cc] = __ldg(a.w_up.d + urow * (LR / 32) + uj);
+#endif
             }
     };
     load_up(blockIdx.x);
@@ -269,7 +299,11 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                 for (int ss = 0; ss < H_SPS; ++ss) p += pv[cc * H_SPS + ss];
                 sum = fmaf(rs[k][cc], p, sum);
             }
+#if FNX_35B
+            lo[k][r] = silu_(sum / (float) HC);
+#else
             q8_block(silu_(sum / (float) HC), &lq[k][r & ~31], &ld[k][r / 32]);
+#endif
         }
         if (blockIdx.x == 0 && a.w_inj && warp < T && lane < HC) {
             const int k = warp, r = LR + lane;
@@ -311,14 +345,24 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             }
             if (inj_item) {
                 if (active) a.inject[k * HC + lane] = sum;
-            } else q8_block(silu_(sum / (float) HC), a.loq + k * LR + (r & ~31), a.lod + k * (LR / 32) + r / 32);
+            } else {
+#if FNX_35B
+                a.lod[k * LR + r] = silu_(sum / (float) HC);
+#else
+                q8_block(silu_(sum / (float) HC), a.loq + k * LR + (r & ~31), a.lod + k * (LR / 32) + r / 32);
+#endif
+            }
         }
     }
     grid_sync(a.bar, a.err, grid);
     // ---------------- up
     if (t < T * HC) rs[t / HC][t % HC] = rs_of(a, t / HC, t % HC);
+#if FNX_35B
+    for (int e = t; e < T * LR; e += H_DT) lo[e / LR][e % LR] = __ldcg(a.lod + e);
+#else
     for (int e = t; e < T * LR / 4; e += H_DT) reinterpret_cast<int*>(&lq[0][0])[e] = __ldcg(reinterpret_cast<const int*>(a.loq) + e);
     for (int e = t; e < T * (LR / 32); e += H_DT) ld[e / (LR / 32)][e % (LR / 32)] = __ldcg(a.lod + e);
+#endif
     __syncthreads();
     }
     // ---------------- up, share vb = 32 columns b
@@ -328,18 +372,29 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         __syncthreads();   // the last share is done with gs / ms
         load_up(vb);
     }
+#if !FNX_35B
     float wsc[HC];
 #pragma unroll
     for (int cc = 0; cc < HC; ++cc) wsc[cc] = ulive ? f16(wsh[cc]) : 0.f;
+#endif
     // one pass per row k, rolled (see the down part): the lane's block of lo against its block of each stream's row
 #pragma unroll 1
     for (int k = 0; k < T; ++k) {
+#if !FNX_35B
         const int4* xp = reinterpret_cast<const int4*>(&lq[k][(ulive ? uj : 0) * 32]);
         const int4 x0 = xp[0], x1 = xp[1];
         const float dl = ld[k][ulive ? uj : 0];
+#endif
         float acc[HC];
 #pragma unroll
         for (int cc = 0; cc < HC; ++cc) {
+#if FNX_35B
+            const uint16_t* w = reinterpret_cast<const uint16_t*>(&wbf[cc][0]);
+            float sum = 0.f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) sum = fmaf(bf(w[i]), lo[k][uj * 16 + i], sum);
+            acc[cc] = sum;
+#else
             const uint4 w0 = wq[cc][0], w1 = wq[cc][1];
             int sacc = __dp4a((int) w0.x, x0.x, 0);
             sacc = __dp4a((int) w0.y, x0.y, sacc);
@@ -350,6 +405,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             sacc = __dp4a((int) w1.z, x1.z, sacc);
             sacc = __dp4a((int) w1.w, x1.w, sacc);
             acc[cc] = wsc[cc] * dl * (float) sacc;
+#endif
         }
 #pragma unroll
         for (int cc = 0; cc < HC; ++cc) {

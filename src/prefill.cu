@@ -17,6 +17,7 @@
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "q35_quant.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -95,7 +96,11 @@ constexpr int HCB_THREADS = 256, HCB_PER = N / HCB_THREADS;
 static_assert(N % HCB_THREADS == 0, "stream elements per thread");
 __global__ void __launch_bounds__(HCB_THREADS) k_hcb_prep(float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj,
                                                           const float* __restrict__ wn, float* __restrict__ rs, __half* __restrict__ xh,
-                                                          float eps, const uint16_t* __restrict__ w_inj, float* __restrict__ inject_out) {
+                                                          float eps, const uint16_t* __restrict__ w_inj, float* __restrict__ inject_out
+#if FNX_35B
+                                                          , float* __restrict__ xf
+#endif
+                                                          ) {
     const int t = blockIdx.x, i0 = threadIdx.x;
     __shared__ float sh[32];
     __shared__ float shi[HC][HCB_THREADS / 32];
@@ -121,7 +126,11 @@ __global__ void __launch_bounds__(HCB_THREADS) k_hcb_prep(float* __restrict__ R,
         for (int k = 0; k < HCB_PER; ++k) {
             const int i = i0 + k * HCB_THREADS;
             const float xn = v[k] * wn[c * N + i] * r_s;
+#if FNX_35B
+            xf[(size_t) t * D + c * N + i] = xn;
+#else
             xh[(size_t) t * D + c * N + i] = __float2half(xn);
+#endif
             if (w_inj)
 #pragma unroll
                 for (int r = 0; r < HC; ++r) acc[r] = fmaf(__uint_as_float((unsigned) w_inj[(size_t) r * D + c * N + i] << 16), xn, acc[r]);
@@ -146,6 +155,11 @@ __global__ void __launch_bounds__(HCB_THREADS) k_hcb_prep(float* __restrict__ R,
 __global__ void k_hcb_lo(const float* __restrict__ down, int n, __half* __restrict__ lo) {
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) lo[e] = __float2half(pf_silu(down[e] / (float) HC));
 }
+#if FNX_35B
+__global__ void k_hcb_lo_f32(float* lo, int n) {
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) lo[e] = pf_silu(lo[e] / (float) HC);
+}
+#endif
 // per row t: mixed[t][i] = mean_c xn_c[i] * sigmoid(up_c[i]), then (with w_inj: bf16 rows of D) inject[t][r] =
 // w_inj[r] . xn[t]: warps 4 r .. 4 r + 3 take a quarter of D each, their sums added in order. xn = R wn rs,
 // recomputed with k_hcb_prep's operations (so its values) rather than kept as a copy
@@ -420,6 +434,55 @@ void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, i
     k_f32_f16<<<grid_for((size_t) C * cols), 256, 0, s>>>(x, (size_t) C * cols, p.xh);
     pf_dense_xh(p, w, rows, cols, C, out, ldo, s);
 }
+
+#if FNX_35B
+struct PrefillHalf {
+    __host__ __device__ float operator()(uint16_t x) const { return __half2float(__half{__half_raw{x}}); }
+};
+
+template <GgmlType TYPE>
+__global__ void k_q35_dense_f16(const uint8_t* raw, int cols, int rows, __half* out) {
+    constexpr int bytes = TYPE == T_Q4_K ? 144 : 210;
+    const size_t n = (size_t) cols * rows;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        const uint8_t* block = raw + (i / 256) * bytes;
+        const float v = TYPE == T_Q4_K ? q35::q4_k_value(block, i % 256, PrefillHalf{})
+                                      : q35::q6_k_value(block, i % 256, PrefillHalf{});
+        out[i] = __float2half_rn(v);
+    }
+}
+
+__global__ void k_q35_packed_f16(const float* x, int live, const int* from, int cols, int rows, __half* out) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < (size_t) rows * cols;
+         i += (size_t) gridDim.x * blockDim.x) {
+        const int c = i % cols, b = from[c / 32];
+        out[i] = __float2half_rn(b < 0 ? 0.0f : x[i / cols * live + b * 32 + c % 32]);
+    }
+}
+
+void pf_q35_xh(Engine::Pf& p, const DW& w, int C, float* out, int ldo, cudaStream_t s) {
+    const int cols = w.n_in, rows = w.n_out;
+    if (!w.p || cols < 256 || cols % 256 || rows < 1 || rows > ldo ||
+        (w.type != T_Q4_K && w.type != T_Q6_K) ||
+        w.row_bytes != (size_t) (cols / 256) * (w.type == T_Q4_K ? 144 : 210))
+        throw std::runtime_error("35b: unexpected quantized prefill matrix");
+    const int slice = (int) std::min<size_t>(rows, PF_WH / cols / 128 * 128);
+    if (slice < 1) throw std::runtime_error("35b: quantized prefill matrix exceeds staging capacity");
+    for (int r0 = 0; r0 < rows; r0 += slice) {
+        const int nr = std::min(slice, rows - r0);
+        const auto* src = (const uint8_t*) w.p + (size_t) r0 * w.row_bytes;
+        const auto grid = grid_for((size_t) nr * cols);
+        if (w.type == T_Q4_K) k_q35_dense_f16<T_Q4_K><<<grid, 256, 0, s>>>(src, cols, nr, p.wh);
+        else k_q35_dense_f16<T_Q6_K><<<grid, 256, 0, s>>>(src, cols, nr, p.wh);
+        ckc(cudaGetLastError(), "35b quantized prefill");
+        pf_gemm(p, p.wh, nr, cols, p.xh, C, out + r0, ldo, s);
+    }
+}
+void pf_q35(Engine::Pf& p, const DW& w, const float* x, int C, float* out, cudaStream_t s) {
+    k_f32_f16<<<grid_for((size_t) C * w.n_in), 256, 0, s>>>(x, (size_t) C * w.n_in, p.xh);
+    pf_q35_xh(p, w, C, out, w.n_out, s);
+}
+#endif
 // out = W . x, f32 weights [rows][cols] and activations
 void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x, int C, float* out, int ldo) {
     const float one = 1.0f, zero = 0.0f;
@@ -428,6 +491,18 @@ void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x,
 // the hyper-connection read for C rows (see hc.cuh for what it computes)
 void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
                 const uint16_t* w_inj, float eps, float* mixed, float* inject, int C, cudaStream_t s) {
+#if FNX_35B
+    if (!w_down.bf16 || !w_up.bf16 || (w_inj && w_inj != w_down.bf16 + (size_t) LR * D))
+        throw std::runtime_error("35b: prefill HC needs BF16 down[/inject] and up");
+    static_assert((size_t) LR * D * 2 <= PF_WH, "F32 HC staging in the FP16 buffer");
+    float* wf = reinterpret_cast<float*>(p.wh);
+    k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, nullptr, eps, w_inj, inject, p.xf);
+    k_bf16_f32<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.bf16, (size_t) LR * D, wf);
+    pf_sgemm(p, wf, LR, D, p.xf, C, p.lo32, LR);
+    k_hcb_lo_f32<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR);
+    k_bf16_f32<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.bf16, (size_t) D * LR, wf);
+    pf_sgemm(p, wf, D, LR, p.lo32, C, p.up32, D);
+#else
     k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
     k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
     pf_gemm(p, p.wh, LR, D, p.xh, C, p.lo32, LR, s);
@@ -444,6 +519,7 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.up32,
                          CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm (hc up)");
     }
+#endif
     k_hcb_mixinj<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.up32, mixed, p.xh, nullptr, nullptr);   // prep made the inject rows
     // FNX_PF_HC_CHECK=1 (debugging): the inject rows the way k_hcb_mixinj made them, against prep's
     static const bool check = std::getenv("FNX_PF_HC_CHECK") != nullptr;
@@ -1081,7 +1157,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         if (j < 0) return;
         p.att_pend = -1;
         pf_attn_finish(p, c, rows, j & 1, b.st);
+#if FNX_35B
+        pf_q35(p, w.L[l].wo, p.att, rows, p.boak[j], b.st);
+#else
         pf_dense(p, w.L[l].wo.s, N, w.nq * HD, p.att, rows, p.boak[j], N, b.st);
+#endif
         if (l < NL - 1 || mtp_) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows);   // the last layer's sum: unused
     };
     for (int l = 0; l < NL; ++l) {
@@ -1099,8 +1179,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     ckc(cudaMemcpyAsync(p.ple_emb, pf_ple_[set], (size_t) C * N * 4, cudaMemcpyHostToDevice, s), "ple");
                     hc_write(p.R, p.bo_f, p.inj_f, C, s);
                     apply = false;
+#if FNX_35B
+                    pf_q35(p, w.ple_key, p.ple_emb, C, p.ple_key, s);
+                    pf_q35(p, w.ple_value, p.ple_emb, C, p.ple_val, s);
+#else
                     pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s);
                     pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s);
+#endif
                     // per group (the conv history runs row by row); ple_tmp holds a group's gated and normed rows
                     for (int g = 0; g < ng; ++g) {
                         const int r0 = g * MAXT, Tg = std::min(MAXT, C - r0);
@@ -1112,17 +1197,34 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                            p.inj_a, C, s);
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
+#if FNX_35B
+                    pf_q35_xh(p, L.qkvz, C, p.qkvz, rs_qkvz, s);
+#else
                     pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
+#endif
                     pf_sgemm(p, L.ab, 2 * nv, N, p.mixed, C, p.ab, 2 * nv);
                     gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
                                p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
+#if FNX_35B
+                    k_q35_packed_f16<<<grid_for((size_t) C * w.ssm_pack_cols), 256, 0, s>>>(
+                            p.y32, nv * HS, w.ssm_pack32, w.ssm_pack_cols, C, p.xh);
+                    ckc(cudaGetLastError(), "35b recurrent prefill activation packing");
+                    pf_q35_xh(p, L.ssm_out, C, p.bo_a, N, s);
+#else
                     pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s);
+#endif
                 } else {
                     finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
+#if FNX_35B
+                    pf_q35(p, L.wq, p.mixed, C, p.qg, s);
+                    pf_q35_xh(p, L.wk, C, p.k, NKVH * HD, s);
+                    pf_q35_xh(p, L.wv, C, p.v, NKVH * HD, s);
+#else
                     pf_dense(p, L.wq.s, NQH * 2 * HD, N, p.mixed, C, p.qg, NQH * 2 * HD, s);
                     pf_dense_xh(p, L.wk.s, NKVH * HD, N, C, p.k, NKVH * HD, s);
                     pf_dense_xh(p, L.wv.s, NKVH * HD, N, C, p.v, NKVH * HD, s);
+#endif
                     attn_prep(p.qg, p.k, L.q_norm, L.k_norm, NQH, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
                     kv_append(p.k, p.v, b.kc[l], b.vc[l], b.pg, b.att_ring.card, C, p.ctl, s);
                     // the indexer: bf16 projections as f32 (llama.cpp's choice past 8 rows on a V100)
@@ -1148,7 +1250,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         p.att_pend = j, p.att_pend_rows = C;
                     } else {
                         if (!p.attn_dec) pf_attention(p, b, b.kc[l], b.vc[l], c, C, s);
+#if FNX_35B
+                        pf_q35(p, L.wo, p.att, C, p.bo_a, s);
+#else
                         pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s);
+#endif
                     }
                 }
             });

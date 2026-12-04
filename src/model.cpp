@@ -452,6 +452,12 @@ struct Up {
         return w;
     }
 #if FNX_35B
+    Q8S q35_hc(const Tensor& t) {
+        if (t.type != T_BF16) throw std::runtime_error(t.name + ": expected native BF16 HC");
+        Q8S w;
+        w.bf16 = put<uint16_t>(t.data, t.nbytes);
+        return w;
+    }
     DW q35_cols(const Tensor& t, const q35::PackedColumns& plan) {
         DW w;
         w.type = t.type;
@@ -800,9 +806,15 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         const char* hp[2] = {"hc_attn_", "hc_ffn_"};
         for (int h = 0; h < 2; ++h) {
             w.hc_norm[h] = up.f32(L(l, (std::string(hp[h]) + "norm.weight").c_str()), D);
+#if FNX_35B
+            w.hc_down[h] = up.q35_hc(L(l, (std::string(hp[h]) + "down_inject.weight").c_str()));
+            w.hc_up[h] = up.q35_hc(L(l, (std::string(hp[h]) + "up.weight").c_str()));
+            w.hc_inj[h] = const_cast<uint16_t*>(w.hc_down[h].bf16 + (size_t) LR * D);
+#else
             w.hc_down[h] = up.q8split(L(l, (std::string(hp[h]) + "down.weight").c_str()));
             w.hc_up[h] = up.q8split(L(l, (std::string(hp[h]) + "up.weight").c_str()));
             w.hc_inj[h] = up.bf16(L(l, (std::string(hp[h]) + "inject.weight").c_str()));
+#endif
         }
         const Tensor& gi = L(l, "ffn_gate_inp.weight");
         const Tensor& gs = L(l, "ffn_gate_inp_shexp.weight");
@@ -878,13 +890,22 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             if (pc.ne[0] != 4 || pc.ne[1] != D)
                 throw std::runtime_error("fnx: " + pc.name + " is " + std::to_string(pc.ne[0]) + " by " + std::to_string(pc.ne[1]) +
                                          ", not the 4 by " + std::to_string(D) + " k_ple_conv reads");
+#if FNX_35B
+            c.ple_conv = up.q35_bf16_rows(pc, range(0, D), 4);
+#else
             c.ple_conv = up.f32(pc, 4 * D);
+#endif
         }
         st.done(l);
     }
     c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
+#if FNX_35B
+    c.head_down = up.q35_hc(st.t(NL, "output_hc_down.weight"));
+    c.head_up = up.q35_hc(st.t(NL, "output_hc_up.weight"));
+#else
     c.head_down = up.q8split(st.t(NL, "output_hc_down.weight"));
     c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
+#endif
     c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
     st.done(NL);
     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
@@ -1258,7 +1279,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                                      " of them, or build for " + std::to_string(ndev) + " (make FNX_NCARD=" + std::to_string(ndev) + ")");
         check_cards();
     }
-#if FNX_27B
+#if FNX_35B
+    const std::string p = "qwen4exp.";     // checked before CUDA
+#elif FNX_27B
     const std::string p = "qwen35.";
     // block_count holds the draft (nextn) layer too
     if (g.i(p + "block_count") != NL + g.i(p + "nextn_predict_layers") || g.i(p + "nextn_predict_layers") != 1 ||
@@ -1315,9 +1338,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     }
 #else
     ple_table = &g.t("per_layer_token_embd.weight");
+#if FNX_35B
+    if (tok_embd->type != T_Q4_K || ple_table->type != T_Q5_0)
+        throw std::runtime_error("35b: expected Q4_K token and Q5_0 PLE embeddings");
+#else
     if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
     if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
         throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
+#endif
     vocab = (int) tok_embd->ne[1];
     // the host gathers rows of these two every window: a row faulted in from the disk through the mapping costs
     // milliseconds, so they are locked in RAM; FNX_NGRAM=disk leaves the table on the disk and reads its rows (PleRows)
@@ -1646,7 +1674,7 @@ void card_ptrs(CardW& c, F f) {
     for (const char*& p : c.ec_host_gu) f(p);
     for (const char*& p : c.ec_host_dn) f(p);
 }
-#if !FNX_27B
+#if !FNX_27B && !FNX_35B
 static_assert(sizeof(LayerW) == 952, "LayerW changed: put its new addresses in card_ptrs, then update this size");
 #endif
 }  // namespace

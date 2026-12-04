@@ -963,8 +963,11 @@ __global__ void k_q35_pack_q8_1(const block_q8_1* src, block_q8_1* dst, const in
     const int at = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (at >= padded) return;
     const int i = from[at];
-    if (i >= 0) dst[row * padded + at] = src[row * live + i];
-    else dst[row * padded + at] = block_q8_1{};
+    static_assert(sizeof(block_q8_1) == 9 * sizeof(uint32_t), "Q8_1 words");
+    uint32_t* to = reinterpret_cast<uint32_t*>(dst + row * padded + at);
+    const uint32_t* val = reinterpret_cast<const uint32_t*>(src + row * live + (i < 0 ? 0 : i));
+#pragma unroll
+    for (int j = 0; j < 9; ++j) to[j] = i < 0 ? 0u : val[j];
 }
 void q35_pack_q8_1(const void* src, void* dst, const int* from, int live, int padded, int rows, void* st) {
     if (!from || src == dst || live <= 0 || live % 32 || padded < live || padded % 256 || rows <= 0)
@@ -1047,7 +1050,10 @@ void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, 
 
 #endif
 #if FNX_KPART == 3
-size_t hc_scratch_floats(int T) { return (size_t) H_NS * T * H_ROWS + (size_t) T * H_NS + (size_t) T * LR / 4 + (size_t) T * LR / 32 + 1; }
+size_t hc_scratch_floats(int T) {
+    const size_t lo = FNX_35B ? (size_t) T * LR : (size_t) T * LR / 4 + (size_t) T * LR / 32;
+    return (size_t) H_NS * T * H_ROWS + (size_t) T * H_NS + lo + 1;
+}
 
 // FNX_HC1=R: windows of up to R rows (at most 8) take k_hc's one-barrier form (default 3: kbench 1-2 us faster a read at
 // 1-3 rows, the same at 4-5, slower at 8). Read once; the engine reads it when made, so a bad value fails at start
@@ -1102,8 +1108,14 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
              (block_q8_1*) q8};
     a.part = scratch;
     a.ssp = a.part + (size_t) H_NS * T * H_ROWS;
+#if FNX_35B
+    if (!w_down.bf16 || !w_up.bf16 || (w_inj && w_inj != w_down.bf16 + (size_t) LR * D))
+        throw std::runtime_error("35b: HC needs BF16 down[/inject] and up");
+    a.lod = a.ssp + (size_t) T * H_NS;
+#else
     a.loq = (int8_t*) (a.ssp + (size_t) T * H_NS);
     a.lod = a.ssp + (size_t) T * H_NS + (size_t) T * LR / 4;
+#endif
     // the barrier's counter: the last float of a scratch sized for MAXT rows, so it stays put whatever T is
     a.bar = (unsigned*) (scratch + hc_scratch_floats(MAXT) - 1);
     if (q8) twin_of(q8, N, a.tq, a.td);
