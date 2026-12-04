@@ -34,21 +34,17 @@ def cutoff(a, b):
     return dict(rows=rows, changed=int(changed.sum()), margin_drift_max=float(np.abs(mb - ma).max()))
 
 
-def hc(input_, weights, prefix, eps, mode):
-    def activation(x):
-        if mode != "bf16":
-            return cast(x, mode)
-        bits = x.view(np.uint32)
-        rounded = bits + np.uint32(0x7FFF) + ((bits >> 16) & 1)
-        return (rounded & np.uint32(0xFFFF0000)).view(np.float32)
-
-    x = (norm(input_.reshape(-1, 4, 2048), eps, rms=True) *
+def hc(input_, weights, prefix, eps, mode, rms=None, projection=None):
+    if rms is None:
+        rms = lambda x, e: norm(x, e, rms=True)
+    if projection is None:
+        projection = lambda name, x: cast(x, mode) @ weights(name).T
+    x = (rms(input_.reshape(-1, 4, 2048), eps) *
          weights(f"{prefix}_norm.weight").reshape(1, 4, 2048)).reshape(-1, 8192)
-    down = weights(f"{prefix}_down_inject.weight")
-    lo = (activation(x) @ down.T) / np.float32(4)
+    lo = projection(f"{prefix}_down_inject.weight", x) / np.float32(4)
     inject = lo[:, -4:]
     lo = lo[:, :-4]
-    gate = activation(lo * sigmoid(lo)) @ weights(f"{prefix}_up.weight").T
+    gate = projection(f"{prefix}_up.weight", lo * sigmoid(lo))
     return (x * sigmoid(gate)).reshape(-1, 4, 2048).mean(axis=1), inject
 
 
@@ -56,7 +52,7 @@ def scatter(x, bo, inj):
     return x.reshape(-1, 4, 2048) + bo[:, None, :] * (2 * sigmoid(inj))[:, :, None]
 
 
-def ple(x, emb, weights, prefix, eps, mode, projection=None):
+def ple(x, emb, weights, prefix, eps, mode, projection=None, conv_mode="f32", rms=None):
     x = x.reshape(-1, 4, 2048)
     if projection is None:
         xq = cast(emb, mode)
@@ -67,17 +63,20 @@ def ple(x, emb, weights, prefix, eps, mode, projection=None):
         v = projection(f"{prefix}_value.weight", emb, mode)
     k = k.reshape(x.shape)
 
+    if rms is None:
+        rms = lambda a, e: norm(a, e, rms=True)
+
     def weighted_norm(a, kind):
-        return norm(a, eps, rms=True) * weights(f"{prefix}_norm_{kind}.weight").reshape(1, 4, 2048)
+        return rms(a, eps) * weights(f"{prefix}_norm_{kind}.weight").reshape(1, 4, 2048)
 
     s = (weighted_norm(k, "key") * weighted_norm(x, "query")).sum(-1) / np.float32(2048 ** .5)
     gated = v[:, None, :] * sigmoid(np.sign(s) * np.sqrt(np.maximum(np.abs(s), 1.e-6)))[:, :, None]
     z = weighted_norm(gated, "conv").reshape(-1, 8192)
     taps = weights(f"{prefix}_conv1d.weight").reshape(8192, 4)
-    padded = np.pad(z, ((9, 0), (0, 0)))
+    padded = np.pad(cast(z, conv_mode), ((9, 0), (0, 0)))
     conv = sum(taps[:, i] * padded[i * 3:i * 3 + len(z)] for i in range(4))
     conv = conv * sigmoid(conv)
-    return x + gated + conv.reshape(x.shape), gated.reshape(-1, 8192), conv
+    return x + (gated + conv.reshape(x.shape)), gated.reshape(-1, 8192), conv
 
 
 def main():

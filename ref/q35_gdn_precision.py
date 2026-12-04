@@ -18,6 +18,10 @@ def cast(x, mode):
         return x
     if mode == "f16":
         return x.astype(np.float16).astype(np.float32)
+    if mode == "bf16":
+        bits = x.view(np.uint32)
+        rounded = bits + np.uint32(0x7FFF) + ((bits >> 16) & 1)
+        return (rounded & np.uint32(0xFFFF0000)).view(np.float32)
     width = 32 if mode == "q8_1" else 256
     a = x.reshape(-1, width)
     peak = np.take_along_axis(a, np.argmax(np.abs(a), axis=1)[:, None], axis=1)
@@ -45,7 +49,15 @@ def norm(x, eps, rms=False):
     return x / np.sqrt(power(x * x, axis=-1, keepdims=True) + eps)
 
 
-def gdn_first_layer(qkvz, ab, tensors, eps):
+def cpu_rms_norm(x, eps):
+    """Pinned ggml CPU RMSNorm, before its optional gamma multiplication."""
+    mean = (np.sum(x * x, axis=-1, dtype=np.float64, keepdims=True) / x.shape[-1]).astype("f4")
+    return x * (np.float32(1) / np.sqrt(mean + eps))
+
+
+def gdn_first_layer(qkvz, ab, tensors, eps, rms=None):
+    if rms is None:
+        rms = lambda x, e: norm(x, e, rms=True)
     rows, hs, nk, nv = len(qkvz), 128, 16, 32
     boundary = (2 * nk + nv) * hs
     qkv, z = qkvz[:, :boundary], qkvz[:, boundary:].reshape(rows, nv, hs)
@@ -68,7 +80,7 @@ def gdn_first_layer(qkvz, ab, tensors, eps):
         delta = (v[i] - np.einsum("hk,hkv->hv", kt, state)) * beta[i, :, None]
         state += kt[:, :, None] * delta[:, None, :]
         y = np.einsum("hk,hkv->hv", qt, state)
-        out.append(norm(y, eps, rms=True) * tensors["ssm_norm.weight"] * sigmoid(z[i]))
+        out.append(rms(y, eps) * tensors["ssm_norm.weight"] * sigmoid(z[i]))
     return np.asarray(out).reshape(rows, nv * hs)
 
 
