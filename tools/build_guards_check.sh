@@ -37,7 +37,7 @@ refused "FNX_MODEL: fnx, 27b or 35b, not 'q4'" FNX_MODEL=q4
 refused "FNX_MODEL=27b: two, three or four cards" FNX_MODEL=27b FNX_NCARD=6
 refused "FNX_MODEL=35b: three sm_70 cards only" FNX_MODEL=35b ARCH=70 FNX_NCARD=2
 refused "FNX_MODEL=35b: three sm_70 cards only" FNX_MODEL=35b ARCH=86 FNX_NCARD=3
-refused "FNX_MODEL=35b: compile-only" FNX_MODEL=35b ARCH=70 FNX_NCARD=3 install
+refused "FNX_MODEL=35b: isolated trial only" FNX_MODEL=35b ARCH=70 FNX_NCARD=3 install
 # each model's programs asked of the other's build, which would otherwise rewrite build/model on the way to refusing
 refused "make FNX_MODEL=27b" FNX_MODEL=fnx bin/s27_bw_probe
 refused "Flash-Next's, not FNX_MODEL=27b's" FNX_MODEL=27b lab

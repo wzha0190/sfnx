@@ -9,6 +9,7 @@
 // fnx_run MODEL.gguf spec REF.bin GEN.txt K [BAD%]  speculative windows of K perfect drafts from gen's output, BAD% of
 //                                             windows with one draft corrupted: the output must be gen's
 // fnx_run MODEL.gguf logits PROMPT.bin CONT.lgr T OUT.lgr  the prompt, then CONT.lgr's steps in windows of T: top-64s
+// fnx_run MODEL.gguf logits-list CASES.tsv     one load; each line: prompt, continuation, read mode, verify width, output
 // fnx_run MODEL.gguf exact|read|decode|batch|compare ...   the lab's standard checks (lab_check below)
 #include <cmath>
 #include <numeric>
@@ -62,7 +63,7 @@ static double median(std::vector<double> v) {
 // the reference prompt (through the prompt path when prefill, else in windows of MAXT), then the continuation of
 // REF.lgr in windows of T: the top 64 logits of each step to OUT.lgr (fnx_logref's format)
 static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, const char* ref_path, int T, const char* out_path,
-                      bool prefill) {
+                      bool prefill, int read_rows = fnx::MAXT) {
     const std::vector<int> prompt = ref_tokens(prompt_path);
     if (prompt.empty()) { std::fprintf(stderr, "logits needs prompt tokens\n"); return 2; }
     if (T < 1 || T > fnx::MAXT) { std::fprintf(stderr, "T: 1..%d\n", fnx::MAXT); return 2; }
@@ -165,8 +166,8 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
         e.window({feed.back()});
         put_rows(e.last_logits(1), vocab, 0, 1);
     } else
-        for (size_t i = 0; i < feed.size(); i += fnx::MAXT) {
-            std::vector<int> w(feed.begin() + i, feed.begin() + std::min(feed.size(), i + fnx::MAXT));
+        for (size_t i = 0; i < feed.size(); i += read_rows) {
+            std::vector<int> w(feed.begin() + i, feed.begin() + std::min(feed.size(), i + read_rows));
             e.window(w);
             if (i + w.size() == feed.size()) put_rows(e.last_logits((int) w.size()), vocab, (int) w.size() - 1, (int) w.size());
         }
@@ -978,12 +979,12 @@ static bool lab_mode(const std::string& mode) {
 // a known mode with at least its first argument (each mode checks the rest); else the usage on stderr
 static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
-    const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
+    const bool plain = mode == "logits-list" || mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits";
     if (lab_mode(mode) || (plain && argc >= 4)) return true;
     std::fputs("usage: fnx_run MODEL.gguf MODE ARGS...\n"
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
-               "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
+               "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr | logits-list CASES.tsv\n"
                "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n",
                stderr);
     return false;
@@ -1000,6 +1001,28 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     if (mode == "mtp" && argc >= 7) mtp_mode.emplace(m, argv[3], argc > 7 ? argv[7] : "");
     fnx::Engine e(m, (int) fnx::env_int("FNX_MAX_CTX", 4096),
                   (int) fnx::env_int("FNX_LANES", 1));
+    if (mode == "logits-list") {
+        if (argc != 4) throw std::runtime_error("logits-list: expected a case file");
+        std::ifstream in(argv[3]);
+        if (!in) throw std::runtime_error("logits-list: cannot open case file");
+        int n = 0;
+        for (std::string line; std::getline(in, line);) {
+            std::istringstream s(line);
+            std::string prompt, ref, read, out, extra;
+            int verify = 0;
+            if (!(s >> prompt >> ref >> read >> verify >> out) || (s >> extra) ||
+                (read != "prefill" && read != "single" && read != "window"))
+                throw std::runtime_error("logits-list: invalid case " + std::to_string(n + 1));
+            e.reset();
+            std::fprintf(stderr, "logits-list: %s (read %s, verify %d) -> %s\n", prompt.c_str(), read.c_str(), verify, out.c_str());
+            const int status = run_logits(m, e, prompt.c_str(), ref.c_str(), verify, out.c_str(), read == "prefill",
+                                          read == "single" ? 1 : fnx::MAXT);
+            if (status != 0) return status;
+            ++n;
+        }
+        if (!n || in.bad()) throw std::runtime_error("logits-list: no complete cases");
+        return 0;
+    }
     if (mode == "logits") {
         if (argc < 7) { std::fprintf(stderr, "logits needs PROMPT.bin CONT.lgr T OUT.lgr\n"); return 2; }
         return run_logits(m, e, argv[3], argv[4], std::atoi(argv[5]), argv[6],

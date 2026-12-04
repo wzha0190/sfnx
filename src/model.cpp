@@ -1276,7 +1276,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 #if FNX_35B
     q35::check_q4(g, q35::Model::trunk);
     for (int c = 0; c < NCARD; ++c) (void) q35::card_plan(q35::balanced, c);
-    throw std::runtime_error("35b: metadata passed, but accelerator loading is not enabled");
+    if (!env_flag("FNX_35B_TRIAL") || how != Load::PLAIN)
+        throw std::runtime_error("35b: use FNX_35B_TRIAL=1 for an isolated, plain accelerator trial");
 #else
     if (q35::select(g) != q35::Model::other)
         throw std::runtime_error("35b: this binary does not run the selected 35B input; use the CPU metadata check");

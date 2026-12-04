@@ -75,7 +75,7 @@ override FNX_NCARD := $(strip $(FNX_NCARD))
 $(if $(word 2,$(FNX_NCARD)),$(error FNX_NCARD: one value, not '$(FNX_NCARD)'))
 $(if $(filter 2 3 4 6 8,$(FNX_NCARD)),,$(error FNX_NCARD: 2, 3, 4, 6 or 8 (the 24 query heads and 48 value heads split evenly, a 32-value FF block on every card, at most 8 for CUDA's peers a card), not '$(FNX_NCARD)'))
 NVFLAGS += -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH)
-# the model (src/model.hpp): fnx (Flash-Next), 27b (Qwen3.8-27B), or 35b (Qwen4-35B-A3B, compile-only). build/model holds
+# the model (src/model.hpp): fnx (Flash-Next), 27b (Qwen3.8-27B), or 35b (Qwen4-35B-A3B, isolated trial). build/model holds
 # it as build/ncard holds the count; the 27B is built for two, three or four cards (src/s27_attn.cuh: every card reads
 # as many KV heads), other counts refused
 FNX_MODEL ?= fnx
@@ -93,7 +93,7 @@ S27_BIN := bin/s27_run bin/s27_probe bin/s27_ring_test bin/s27_bw_probe
 FNX_BIN := lab bin/fnx_lab bin/fnx_hold build/libfnx_lab.so
 $(if $(and $(filter 0,$(FNX_27B)),$(filter $(S27_BIN),$(MAKECMDGOALS))),$(error $(filter $(S27_BIN),$(MAKECMDGOALS)): make FNX_MODEL=27b))
 $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error $(filter $(FNX_BIN),$(MAKECMDGOALS)): Flash-Next's, not FNX_MODEL=27b's))
-$(if $(and $(filter 1,$(FNX_35B)),$(filter install $(FNX_BIN),$(MAKECMDGOALS))),$(error FNX_MODEL=35b: compile-only; no install or lab))
+$(if $(and $(filter 1,$(FNX_35B)),$(filter install $(FNX_BIN),$(MAKECMDGOALS))),$(error FNX_MODEL=35b: isolated trial only; no install or lab))
 # the stamps, written with make's own $(file) (4.2 and later), not a shell, so no setting's text runs as one; and only
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))

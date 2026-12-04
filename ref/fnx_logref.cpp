@@ -107,10 +107,22 @@ int main(int argc, char** argv) {
         llama_backend_init();
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers = gpu ? 999 : 0;
+        if (gpu) {
+            mp.split_mode = LLAMA_SPLIT_MODE_LAYER;
+            if (const char* mode = std::getenv("FNX_LOGREF_GPU_SPLIT")) {
+                if (std::strcmp(mode, "none") == 0) mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+                else if (std::strcmp(mode, "layer") != 0) throw std::runtime_error("FNX_LOGREF_GPU_SPLIT: none or layer");
+            }
+        }
         llama_model* model = llama_model_load_from_file(argv[1], mp);
         if (!model) return 1;
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
         llama_context_params cp = llama_context_default_params();
+        if (const char* thr = std::getenv("FNX_LOGREF_THREADS")) {
+            const int n = std::stoi(thr);
+            if (n <= 0) throw std::runtime_error("FNX_LOGREF_THREADS: positive thread count required");
+            cp.n_threads = cp.n_threads_batch = n;
+        }
         cp.n_ctx = (uint32_t) (prompt.size() + N + 16);
         apply_yarn(cp);   // a scaled build's teacher
         // FNX_LOGREF_UBATCH: the prompt's batch size (1: the prompt through the decode path, token by token)
