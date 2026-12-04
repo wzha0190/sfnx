@@ -39,13 +39,17 @@ def main():
         return dequantize(v.data, v.tensor_type)
 
     result = {}
-    for rec_mode, ffn_mode in (("q8_1", "q8_1"), ("mmq", "q8_1"), ("mmq", "mmq")):
+    for rec_mode, ffn_mode, ple_mode in (("q8_1", "q8_1", "q8_1"), ("mmq", "q8_1", "q8_1"),
+                                         ("mmq", "mmq", "q8_1"), ("mmq", "mmq", "mmq")):
         residual = x0
-        result[f"{rec_mode}/{ffn_mode}"] = stats = {}
+        result[f"{rec_mode}/{ffn_mode}/{ple_mode}"] = stats = {}
         for layer in (0, 1, 2):
             prefix = f"blk.{layer}."
             if layer == 1:
-                residual, _, _ = ple(residual, ref["ple_embd"], w, prefix + "ple", eps, "q8_1")
+                residual, gated, conv = ple(residual, ref["ple_embd"], w, prefix + "ple", eps, ple_mode,
+                                            lambda name, x, mode: project(t[name], x, mode))
+                stats["ple"] = {"gated": score(ref["ple_gated_value-1"], gated),
+                                "conv": score(ref["ple_conv_out-1"], conv)}
             mixed, inj = hc(residual, w, prefix + "hc_attn", eps, "f32")
             props = {s: w(prefix + s) for s in ("ssm_conv1d.weight", "ssm_dt.bias", "ssm_a", "ssm_norm.weight")}
             qkvz = project(t[prefix + "attn_qkv_gate.weight"], mixed, rec_mode)

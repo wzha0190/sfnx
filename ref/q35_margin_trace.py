@@ -56,11 +56,16 @@ def scatter(x, bo, inj):
     return x.reshape(-1, 4, 2048) + bo[:, None, :] * (2 * sigmoid(inj))[:, :, None]
 
 
-def ple(x, emb, weights, prefix, eps, mode):
+def ple(x, emb, weights, prefix, eps, mode, projection=None):
     x = x.reshape(-1, 4, 2048)
-    xq = cast(emb, mode)
-    k = (xq @ weights(f"{prefix}_key.weight").T).reshape(x.shape)
-    v = xq @ weights(f"{prefix}_value.weight").T
+    if projection is None:
+        xq = cast(emb, mode)
+        k = xq @ weights(f"{prefix}_key.weight").T
+        v = xq @ weights(f"{prefix}_value.weight").T
+    else:
+        k = projection(f"{prefix}_key.weight", emb, mode)
+        v = projection(f"{prefix}_value.weight", emb, mode)
+    k = k.reshape(x.shape)
 
     def weighted_norm(a, kind):
         return norm(a, eps, rms=True) * weights(f"{prefix}_norm_{kind}.weight").reshape(1, 4, 2048)
