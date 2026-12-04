@@ -976,6 +976,42 @@ void q35_pack_q8_1(const void* src, void* dst, const int* from, int live, int pa
             (const block_q8_1*) src, (block_q8_1*) dst, from, live / 32, padded / 32);
     ck_launch("q35_pack_q8_1");
 }
+
+__global__ void k_q35_ff_q8_1(const float* gu, block_q8_1* y, int live, int nb, int at) {
+    const int row = blockIdx.y, b = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b >= nb) return;
+    const int c = b * 32 + lane - at;
+    const float* g = gu + (size_t) row * 2 * live;
+    const float x = c >= 0 && c < live ? silu_(g[c]) * g[live + c] : 0.f;
+    const float amax = wmax(fabsf(x)), sum = wsum(x), d = amax / 127.f;
+    block_q8_1& out = y[(size_t) row * nb + b];
+    out.qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(x / d);
+    if (lane == 0) out.ds = make_half2(__float2half(d), __float2half(sum));
+}
+__global__ void k_q35_ff_half(const float* gu, __half* h, int live, int padded, int at, int rows) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < (size_t) rows * padded;
+         i += (size_t) gridDim.x * blockDim.x) {
+        const int c = i % padded - at;
+        const float* g = gu + i / padded * 2 * live;
+        h[i] = __float2half_rn(c >= 0 && c < live ? silu_(g[c]) * g[live + c] : 0.f);
+    }
+}
+static void q35_ff_check(int live, int padded, int at, int rows) {
+    if (live < 32 || live % 32 || padded < 256 || padded % 256 || at < 0 || at % 32 || live > padded - at || rows < 1)
+        throw std::runtime_error("35b: expert activation shape does not fit K-blocks");
+}
+void q35_ff_q8_1(const float* gu, void* hq, int live, int padded, int at, int rows, void* st) {
+    q35_ff_check(live, padded, at, rows);
+    k_q35_ff_q8_1<<<dim3((padded / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) st>>>(
+            gu, (block_q8_1*) hq, live, padded / 32, at);
+    ck_launch("35b expert activation (Q8_1)");
+}
+void q35_ff_half(const float* gu, uint16_t* h, int live, int padded, int at, int rows, void* st) {
+    q35_ff_check(live, padded, at, rows);
+    const auto blocks = std::min<size_t>(4096, ((size_t) rows * padded + 255) / 256);
+    k_q35_ff_half<<<blocks, 256, 0, (cudaStream_t) st>>>(gu, (__half*) h, live, padded, at, rows);
+    ck_launch("35b expert activation (F16)");
+}
 #endif
 
 #endif

@@ -950,10 +950,15 @@ bool ring_f32() {
 BatchDrafts batch_drafts() {
     static const BatchDrafts mode = [] {
         const char* e = std::getenv("FNX_BATCH_DRAFTS");
+#if FNX_35B
+        if (!e || !std::strcmp(e, "0")) return BatchDrafts::off;
+        throw std::runtime_error("35b: FNX_BATCH_DRAFTS must be off (0)");
+#else
         if (!e || !std::strcmp(e, "1")) return BatchDrafts::mtp;
         if (!std::strcmp(e, "0")) return BatchDrafts::off;
         if (!std::strcmp(e, "lookup")) return BatchDrafts::lookup;
         throw std::runtime_error(std::string("FNX_BATCH_DRAFTS: 0, lookup or 1, not '") + e + "'");
+#endif
     }();
     return mode;
 }

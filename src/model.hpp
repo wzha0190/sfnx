@@ -185,6 +185,9 @@ struct CardW {
     int kv0 = 0, nkv = 0;              // KV heads [kv0, kv0 + nkv)
     // ff split
     int ff0 = 0, ff1 = 0;
+#if FNX_35B
+    int ff_pack_cols = 0, ff_pack_at = 0;
+#endif
 #if FNX_27B
     int fd0 = 0, fd1 = 0;              // the dense FFN's
     const float* out_norm = nullptr;

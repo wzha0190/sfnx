@@ -796,6 +796,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         throw std::runtime_error("35b: recurrent loader and card plan disagree");
     c.ssm_pack32 = up.put<int>(ssm_pack.data(), ssm_pack.size() * sizeof(int));
     c.ssm_pack_cols = q35_plan.recurrent_out.padded();
+    c.ff_pack_cols = q35_plan.expert_out.padded();
+    c.ff_pack_at = q35_plan.expert_out.local_at.front();
+    if (host_experts || !resident.empty() || store)
+        throw std::runtime_error("35b: only direct VRAM expert residency is implemented");
 #endif
     c.L.resize(NL);
     std::vector<const char*> hgu(host_experts ? (size_t) NL * NEXP : 0), hdn(hgu.size());   // the experts' host copies
@@ -867,10 +871,20 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.idx_kn = up.f32(L(l, "indexer.k_norm.weight"), QSA_KEY);
         }
         w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
+#if FNX_35B
+        const Tensor& dn = L(l, "ffn_down_exps.weight");
+        // q35_cols views all GGUF rows (expert-major) for one upload. Kernels address it by expert stride.
+        w.down_e = up.q35_cols(dn, q35_plan.expert_out);
+        w.down_e.n_out = N;
+        w.down_e_stride = (size_t) N * w.down_e.row_bytes;
+        w.sh_gu = up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1));
+        w.sh_down = up.q35_cols(L(l, "ffn_down_shexp.weight"), q35_plan.expert_out);
+#else
         w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd);
         w.sh_gu = up.dense(up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
         w.sh_down = up.dense(up.cols(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
         if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("fnx: the shared expert is not Q8_0");
+#endif
         if (l == PLE_LAYER) {
             const Tensor& pk = L(l, "ple_key.weight");
             const Tensor& pv = L(l, "ple_value.weight");
@@ -1508,6 +1522,13 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 void Model::choose_residency() {
     resident.clear();
     score.clear();
+#if FNX_35B
+    if (std::getenv("FNX_EXPERT_PROFILE") || (std::getenv("FNX_ARENA") && std::strcmp(std::getenv("FNX_ARENA"), "0")) ||
+        (std::getenv("FNX_EXPERT_RAM_GIB") && std::strcmp(std::getenv("FNX_EXPERT_RAM_GIB"), "off")))
+        throw std::runtime_error("35b: only fully resident experts are supported");
+    arena = false;
+    return;
+#endif
     // prod's settings are the defaults: the arena, the coldest 3 GiB of experts in RAM, ranked by
     // data/expert-routes.bin (expert use tallied over an agentic code-review panel).
     // FNX_ARENA=0 and FNX_EXPERT_RAM_GIB=off together: every expert in VRAM, no expert cache

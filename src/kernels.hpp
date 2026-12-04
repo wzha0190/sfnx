@@ -36,6 +36,8 @@ constexpr size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
 void quantize_q8_1(const float* x, void* q, int n, int rows, void* st);
 #if FNX_35B
 void q35_pack_q8_1(const void* src, void* dst, const int* from, int live, int padded, int rows, void* st);
+void q35_ff_q8_1(const float* gu, void* hq, int live, int padded, int at, int rows, void* st);
+void q35_ff_half(const float* gu, uint16_t* h, int live, int padded, int at, int rows, void* st);
 #endif
 // registers the split twin of a q8_1 activation buffer [q8, q8 + bytes): row r of n columns has its values at
 // tq + r n and its scales at td + r n / 32. Writers into the buffer fill the twin too; the dense kernel reads it

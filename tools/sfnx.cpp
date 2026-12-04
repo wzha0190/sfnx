@@ -64,7 +64,11 @@ void say(const std::string& line) {
 
 struct Args {
     std::string gguf, mtp_dir, draft_vocab;
+#if FNX_35B
+    int max_ctx = 262144, K = 0, lookup = 0, batch = 1;
+#else
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
+#endif
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
 };
@@ -98,7 +102,14 @@ Args parse_args(int argc, char** argv) {
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
+#if FNX_35B
+    if (a.gguf.empty()) throw std::runtime_error("35b: --native is required");
+    if (!a.mtp_dir.empty() || !a.draft_vocab.empty() || a.K != 0 || a.lookup != 0 || a.vision)
+        throw std::runtime_error("35b: only text with MTP/lookup off is implemented");
+    (void) fnx::batch_drafts();   // refuses a request to use MTP before reading the file
+#else
     if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
+#endif
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     return a;
@@ -437,12 +448,23 @@ struct Server {
         cache->budget = (size_t) a.cache_mib << 20;
         slots.resize((size_t) a.batch);
         slots[0].lane = 0;
-        slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
+        slots[0].sess = make_session(0);
         // every lane and every window graph now: what they take, taken before the first request
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
         e.warm_graphs();
+    }
+
+    std::unique_ptr<fnx::Session> make_session(int lane) {
+#if FNX_35B
+        // The length is unused in the non-speculative path; Session's accepted K range starts at one.
+        auto s = std::make_unique<fnx::Session>(e, 1, 0, EOS, 248045, cache, lane);
+        s->speculate = false;
+        return s;
+#else
+        return std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, lane);
+#endif
     }
 
     // the slot's lane and session, made on first use (lane 0 is slot 0's from the start, but lanes move between
@@ -451,7 +473,7 @@ struct Server {
         Slot& sl = slots[(size_t) slot];
         if (sl.lane < 0) {
             sl.lane = e.add_lane();
-            sl.sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, sl.lane);
+            sl.sess = make_session(sl.lane);
         }
         return *sl.sess;
     }
@@ -1027,9 +1049,11 @@ int main(int argc, char** argv) {
     std::optional<fnx::Engine> e;
     try {
         m.emplace(a.gguf.c_str());
+#if !FNX_35B
         mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
+#endif
         e.emplace(*m, a.max_ctx, a.batch);
-        e->mtp_attach(*mtp);
+        if (mtp) e->mtp_attach(*mtp);
     } catch (const std::exception& ex) {
         fail(ex);
     }

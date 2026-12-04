@@ -177,6 +177,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->xq = dalloc<uint8_t>((size_t) P * q8_1_bytes(N));
 #if FNX_35B
         b->ssm_xq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(w.ssm_pack_cols));
+        b->ff_xq = dalloc<uint8_t>((size_t) P * q8_1_bytes(w.ff_pack_cols));
 #endif
         b->qkvz = dalloc<float>((size_t) MAXT * (w.conv_ch() + w.nv() * HS));
         b->ab = dalloc<float>((size_t) MAXT * 2 * w.nv());
@@ -980,6 +981,16 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     int16_t* const q4k_sums = L.gu_e.type == T_Q4_K ? b.q4k_sums : nullptr;
     hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err,
             T, b.st, b.xq, q4k_sums);
+#if FNX_35B
+    if (L.down_e.ep) throw std::runtime_error("35b: expert decode needs direct VRAM residency");
+    router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st);
+    moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr, q4k_sums);
+    q35_ff_q8_1(b.gu, b.ff_xq, ffs, w.ff_pack_cols, w.ff_pack_at, P, b.st);
+    mmvq(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.ff_xq, b.part, N, b.st);
+    dense(L.sh_gu, b.xq, b.sh_gu, b, T);
+    q35_ff_q8_1(b.sh_gu, b.ff_xq, ffs, w.ff_pack_cols, w.ff_pack_at, T, b.st);
+    dense(L.sh_down, b.ff_xq, b.part + (size_t) P * N, b, T);
+#else
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     const bool sh_in = L.gu_e.type == T_Q4_K && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
@@ -1020,6 +1031,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr, q4k_sums);
     moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
     if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+#endif
     RingMoe m;
     m.part = b.part;
     m.topw = b.topw;

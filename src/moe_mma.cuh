@@ -118,6 +118,26 @@ template <> struct MmTile<GGML_TYPE_Q4_K> {
     }
     __device__ __forceinline__ void put(int k0, int, __half* sw) const { mm_put_k<false>(hd, qv, qv, live, k0, sw); }
 };
+#if FNX_35B
+struct Q35MmaHalf {
+    __host__ __device__ float operator()(uint16_t x) const { return __half2float(__half{__half_raw{x}}); }
+};
+template <> struct MmTile<GGML_TYPE_Q6_K> {
+    __half v[32];
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
+        const int row = row0 + mm_kq_row(), col = k0 + 32 * mm_kq_part();
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(we + (size_t) (row < nrows ? row : 0) * row_a) + col / 256 * 210;
+#pragma unroll
+        for (int j = 0; j < 32; ++j)
+            v[j] = __float2half_rn(row < nrows ? q35::q6_k_value(b, col % 256 + j, Q35MmaHalf{}) : 0.f);
+    }
+    __device__ __forceinline__ void put(int, int, __half* sw) const {
+        __half* dst = sw + mm_kq_row() * MM_LD + mm_kq_part() * 32;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) dst[j] = v[j];
+    }
+};
+#endif
 template <> struct MmTile<GGML_TYPE_Q5_K> {
     uint4 hd, hv, qv;
     bool live;

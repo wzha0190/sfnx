@@ -552,6 +552,12 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         };
         drafts.clear();
         prefetch();
+#if FNX_35B
+        if (!speculate) {
+            qs.clear();
+            continue;   // this build has no draft context to advance
+        }
+#endif
         // the draft layer reads the kept rows either way (its cells stay current for later turns)
         std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
         if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());

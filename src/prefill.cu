@@ -668,7 +668,7 @@ void Engine::prefill_alloc() {
             p->part = a.take<float>((size_t) (pf_c_ * TOPK + pf_c_) * N);
             p->shg = a.take<float>((size_t) pf_c_ * 2 * ffs);
             p->shh = a.take<__half>((size_t) pf_c_ * ffs);
-            p->h16 = a.take<uint16_t>((size_t) pf_c_ * TOPK * ffs);
+            p->h16 = a.take<uint16_t>((size_t) pf_c_ * TOPK * (FNX_35B ? q35::ff_k_padded_capacity : ffs));
         };
         auto attn_set = [&](Arena& a) {
             p->qg = a.take<float>((size_t) pf_c_ * NQH * 2 * HD);
@@ -734,6 +734,9 @@ void Engine::prefill_alloc() {
         p->inj_a = palloc<float>((size_t) pf_c_ * HC);
         p->inj_f = palloc<float>((size_t) pf_c_ * HC);
         p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
+#if FNX_35B
+        if (p->moe_q8) throw std::runtime_error("35b: prefill expert down requires the MMA path");
+#endif
         if (p->moe_q8) {
             p->xq = palloc<uint8_t>((size_t) pf_c_ * q8_1_bytes(N));
             q8_twin(p->xq, (size_t) pf_c_ * q8_1_bytes(N), palloc<int8_t>((size_t) pf_c_ * N), palloc<float>((size_t) pf_c_ * N / 32));
@@ -1305,15 +1308,25 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
                 } else {
                     moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
+#if FNX_35B
+                    q35_ff_half(p.gu, p.h16, ffs, w.ff_pack_cols, w.ff_pack_at, P, s);
+#else
                     swiglu_h16(p.gu, ffs, P, p.h16, s);
+#endif
                     moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
                 }
                 if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
                 // the shared expert: rows P + t of part
+#if FNX_35B
+                pf_q35_xh(p, L.sh_gu, C, p.shg, 2 * ffs, s);
+                q35_ff_half(p.shg, reinterpret_cast<uint16_t*>(p.xh), ffs, w.ff_pack_cols, w.ff_pack_at, C, s);
+                pf_q35_xh(p, L.sh_down, C, p.part + (size_t) P * N, N, s);
+#else
                 pf_dense_xh(p, L.sh_gu.s, 2 * ffs, N, C, p.shg, 2 * ffs, s);   // xh: still the f16 of mixed
                 k_pf_swiglu<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shg, ffs, C, p.shh);
                 k_q8s_f16<<<grid_for((size_t) N * ffs), 256, 0, s>>>(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh);
                 pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
+#endif
                 ckc(cudaGetLastError(), "ffn");
             });
             each([&](int c, CardBuf& b, const CardW&, Pf& p) {
