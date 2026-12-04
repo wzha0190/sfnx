@@ -17,6 +17,8 @@ from refio import tokens
 
 def project(t, x, mode):
     w = dequantize(t.data, t.tensor_type)
+    if mode == "f16xf16":
+        return cast(x, "f16") @ cast(w, "f16").T
     if mode != "mmq":
         return cast(x, mode) @ w.T
     a = x.reshape(-1, 32)

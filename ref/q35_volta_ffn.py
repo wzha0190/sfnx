@@ -15,15 +15,16 @@ from q35_mmq_replay import project
 from refio import tokens
 
 
-def ffn(rows, matrices, mode, indices):
+def ffn(rows, matrices, mode, indices, shared_mode=None):
     def mat(name, expert=None):
         t = matrices[name]
         return t if expert is None else SimpleNamespace(data=t.data[expert], tensor_type=t.tensor_type)
 
     def expert(x, suffix, index=None):
-        gate = project(mat("gate_" + suffix, index), x, mode)
-        up = project(mat("up_" + suffix, index), x, mode)
-        return project(mat("down_" + suffix, index), gate * sigmoid(gate) * up, mode)
+        fmt = (shared_mode or mode) if index is None else mode
+        gate = project(mat("gate_" + suffix, index), x, fmt)
+        up = project(mat("up_" + suffix, index), x, fmt)
+        return project(mat("down_" + suffix, index), gate * sigmoid(gate) * up, fmt)
 
     route = mat("gate_inp")
     logits = rows @ dequantize(route.data, route.tensor_type).T

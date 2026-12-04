@@ -159,6 +159,14 @@ __global__ void k_hcb_lo(const float* __restrict__ down, int n, __half* __restri
 __global__ void k_hcb_lo_f32(float* lo, int n) {
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) lo[e] = pf_silu(lo[e] / (float) HC);
 }
+__global__ void k_hcb_lo_inject(const float* down, float* lo, float* inj, int C) {
+    constexpr int width = LR + HC;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < C * width; e += gridDim.x * blockDim.x) {
+        const int t = e / width, r = e % width;
+        if (r < LR) lo[t * LR + r] = pf_silu(down[e] / (float) HC);
+        else inj[t * HC + r - LR] = down[e];  // the native scatter divides by HC
+    }
+}
 #endif
 // per row t: mixed[t][i] = mean_c xn_c[i] * sigmoid(up_c[i]), then (with w_inj: bf16 rows of D) inject[t][r] =
 // w_inj[r] . xn[t]: warps 4 r .. 4 r + 3 take a quarter of D each, their sums added in order. xn = R wn rs,
@@ -372,6 +380,9 @@ struct Engine::Pf {
     int* ctl;                         // [1 + chunk rows / MAXT][2]: the chunk's (position, tag), then each group's
     Ring ring;
     bool f16acc = false;
+#if FNX_35B
+    cublasHandle_t q35_hc_blas = nullptr;
+#endif
     // a pass's chunks: what a chunk carries from one layer, or one half, to the next (R, ctl, bo_f, inj_f, bo_a, inj_a
     // above point at the chunk's while it runs; [0] are those)
     int pass = 1;                     // chunks per pass: FNX_PF_PASS (default 2; 4 with an ExpertCache)
@@ -499,14 +510,27 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
 #if FNX_35B
     if (!w_down.bf16 || !w_up.bf16 || (w_inj && w_inj != w_down.bf16 + (size_t) LR * D))
         throw std::runtime_error("35b: prefill HC needs BF16 down[/inject] and up");
-    static_assert((size_t) LR * D * 2 <= PF_WH, "F32 HC staging in the FP16 buffer");
+    static_assert((size_t) (LR + HC) * D * 2 <= PF_WH, "F32 HC staging in the FP16 buffer");
     float* wf = reinterpret_cast<float*>(p.wh);
-    k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, nullptr, eps, w_inj, inject, p.xf);
-    k_bf16_f32<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.bf16, (size_t) LR * D, wf);
-    pf_sgemm(p, wf, LR, D, p.xf, C, p.lo32, LR);
-    k_hcb_lo_f32<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR);
+    const bool fused = p.q35_hc_blas && w_inj && C > 8;
+    k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, nullptr, eps,
+                                         fused ? nullptr : w_inj, inject, p.xf);
+    const int rows = fused ? LR + HC : LR;
+    k_bf16_f32<<<grid_for((size_t) rows * D), 256, 0, s>>>(w_down.bf16, (size_t) rows * D, wf);
+    const float one = 1.0f, zero = 0.0f;
+    if (fused) {
+        ckb(cublasSgemm(p.q35_hc_blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, D, &one, wf, D,
+                       p.xf, D, &zero, p.up32, rows), "HC down/inject");
+        k_hcb_lo_inject<<<grid_for((size_t) C * rows), 256, 0, s>>>(p.up32, p.lo32, inject, C);
+    } else {
+        pf_sgemm(p, wf, LR, D, p.xf, C, p.lo32, LR);
+        k_hcb_lo_f32<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR);
+    }
     k_bf16_f32<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.bf16, (size_t) D * LR, wf);
-    pf_sgemm(p, wf, D, LR, p.lo32, C, p.up32, D);
+    if (fused)
+        ckb(cublasSgemm(p.q35_hc_blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, wf, LR,
+                       p.lo32, LR, &zero, p.up32, D), "HC up");
+    else pf_sgemm(p, wf, D, LR, p.lo32, C, p.up32, D);
 #else
     k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
     k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
@@ -663,6 +687,19 @@ void Engine::prefill_alloc() {
         ckb(cublasSetStream(p->blas, b.st), "stream");
         ckb(cublasSetMathMode(p->blas, CUBLAS_TENSOR_OP_MATH), "math mode");
         p->f16acc = env_flag("FNX_PF_F16ACC");
+#if FNX_35B
+        if (env_flag("FNX_Q35_PF_HC_VOLTA")) {
+            // Pinned ggml handle settings, dedicated to large HC
+            // projections so the rest of the prompt math stays fixed.
+            constexpr size_t bytes = 4 * 1024 * 1024;
+            auto* workspace = palloc<uint8_t>(bytes);
+            ckb(cublasCreate(&p->q35_hc_blas), "HC handle");
+            own([d = b.dev, h = p->q35_hc_blas] { cudaSetDevice(d); cublasDestroy(h); });
+            ckb(cublasSetMathMode(p->q35_hc_blas, CUBLAS_TF32_TENSOR_OP_MATH), "HC math mode");
+            ckb(cublasSetStream(p->q35_hc_blas, b.st), "HC stream");
+            ckb(cublasSetWorkspace(p->q35_hc_blas, workspace, bytes), "HC workspace");
+        }
+#endif
         const int ffs = w.ff1 - w.ff0, rs_qkvz = w.conv_ch() + w.nv() * HS;
         // the borrowed block (the recurrent snapshots): the phase region, then whole-chunk scratch; the rest on its own
         Arena big{(char*) b.snap_block, b.snap_block_bytes};
