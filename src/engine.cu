@@ -5,6 +5,7 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "peer_probe.hpp"
+#include "q35_rows.hpp"
 
 #include <cuda_runtime.h>
 #include <unistd.h>
@@ -840,7 +841,9 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
 }
 
 void Engine::ple_dequant(int p0, int T, const std::function<int(int)>& tok_at_cell, float* ple) const {
+#if !FNX_35B
     static const int8_t kv4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+#endif
     const Tensor& pt = *m_.ple_table;
     const size_t prb = m_.ple_rows->row_bytes();
     // one gather for the window: from the disk (FNX_NGRAM=disk) its misses are read together, by as many threads as
@@ -860,6 +863,10 @@ void Engine::ple_dequant(int p0, int T, const std::function<int(int)>& tok_at_ce
         for (int h = 0; h < PLE_HEADS; ++h) {
             const size_t i = (size_t) t * PLE_HEADS + h;
             const uint8_t* src = ram ? m_.ple_rows->ram_row(rows[i]) : &raw[i * prb];
+#if FNX_35B
+            if (pt.type != T_Q5_0) throw std::runtime_error("35b: PLE embedding is not Q5_0");
+            q35::q5_0_row(src, &ple[(size_t) t * N + h * PLE_DIM], PLE_DIM, h2f);
+#else
             for (int b = 0; b < PLE_DIM / 32; ++b) {
                 float* dst = &ple[(size_t) t * N + h * PLE_DIM + b * 32];
                 uint16_t dh;
@@ -877,6 +884,7 @@ void Engine::ple_dequant(int p0, int T, const std::function<int(int)>& tok_at_ce
                     dst[j + 16] = d * kv4[qs[j] >> 4];
                 }
             }
+#endif
         }
 }
 

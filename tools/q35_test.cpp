@@ -1,6 +1,7 @@
 // CPU geometry/reduction checks; optionally validate publisher GGUF headers without loading weights.
 #include "../src/q35_gguf.hpp"
 #include "../src/model.hpp"
+#include "../src/q35_rows.hpp"
 
 #include <array>
 #include <cstdio>
@@ -140,6 +141,59 @@ void ring_test() {
         }
     }
 }
+
+void quant_rows_test() {
+    // Two distinct blocks apiece, with every 5th-bit position exercised and scales/minima > 15.
+    const auto half = [](uint16_t bits) {
+        if (bits == 0x3c00) return 1.0f;
+        if (bits == 0x3800) return 0.5f;
+        throw std::runtime_error("unexpected scale in row fixture");
+    };
+    uint8_t q5[44] = {};
+    float got5[64];
+    for (int b = 0; b < 2; ++b) {
+        uint8_t* p = &q5[b * 22];
+        p[1] = b ? 0x38 : 0x3c;
+        for (int i = 0; i < 32; ++i) {
+            const unsigned v = (i * 13 + b * 17) % 32;
+            p[2 + i / 8] |= (v >> 4) << (i % 8);
+            p[6 + i % 16] |= (v & 15) << (i >= 16 ? 4 : 0);
+        }
+    }
+    q5_0_row(q5, got5, 64, half);
+    for (int b = 0; b < 2; ++b)
+        for (int i = 0; i < 32; ++i)
+            check(got5[b * 32 + i] == ((i * 13 + b * 17) % 32 - 16) * (b ? .5f : 1.f), "Q5_0 dequant");
+
+    uint8_t q4[288] = {};
+    float got4[512];
+    for (int b = 0; b < 2; ++b) {
+        auto* p = &q4[b * 144];
+        p[1] = b ? 0x38 : 0x3c;
+        p[3] = 0x38;
+        for (int g = 0; g < 8; ++g) {
+            const int sc = 7 + g * 7 + b, mn = 49 - g * 5 - b;
+            if (g < 4) {
+                p[4 + g] |= sc;
+                p[8 + g] |= mn;
+            } else {
+                p[g] |= (sc >> 4) << 6;
+                p[4 + g] |= (mn >> 4) << 6;
+                p[8 + g] = (sc & 15) | ((mn & 15) << 4);
+            }
+            for (int i = 0; i < 32; ++i)
+                p[16 + g / 2 * 32 + i] |= ((i + g * 3 + b) % 16) << (g % 2 * 4);
+        }
+    }
+    q4_k_row(q4, got4, 512, half);
+    for (int b = 0; b < 2; ++b)
+        for (int g = 0; g < 8; ++g)
+            for (int i = 0; i < 32; ++i) {
+                const float expected = (b ? .5f : 1.f) * (7 + g * 7 + b) * ((i + g * 3 + b) % 16) -
+                                       .5f * (49 - g * 5 - b);
+                check(got4[b * 256 + g * 32 + i] == expected, "Q4_K dequant");
+            }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -149,6 +203,7 @@ int main(int argc, char** argv) {
         split_test(balanced);
         split_test(whole_keys);
         ring_test();
+        quant_rows_test();
         if (argc == 4) {
             const q35::Model roles[] = {q35::Model::trunk, q35::Model::mtp, q35::Model::projector};
             for (int i = 0; i < 3; ++i) {

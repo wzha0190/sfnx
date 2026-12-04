@@ -1,6 +1,7 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "q35_rows.hpp"
 
 #include <cuda_runtime.h>
 
@@ -332,12 +333,17 @@ void Engine::embed_token(int tok, int cell, float* out) const {
     if (tok < 0 || tok >= m_.vocab) throw std::runtime_error("embed: token " + std::to_string(tok) + " outside the vocabulary");
     const Tensor& te = *m_.tok_embd;
     const uint8_t* row = te.data + (size_t) tok * te.row_bytes();
+#if FNX_35B
+    if (te.type != T_Q4_K) throw std::runtime_error("35b: token embedding is not Q4_K");
+    q35::q4_k_row(row, out, N, h2f);
+#else
     for (int b = 0; b < N / 32; ++b) {
         uint16_t dh;
         std::memcpy(&dh, row + b * 34, 2);
         const float d = h2f(dh);
         for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (float) (int8_t) row[b * 34 + 2 + j];
     }
+#endif
 }
 
 void Engine::dump_dev(const std::string& name, int layer, const float* p, int T, int n) {

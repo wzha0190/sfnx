@@ -110,7 +110,7 @@ $(if $(NVCC_VERSION),,$(if $(wildcard $(NVCC)),$(warning nvcc at $(NVCC) gave no
 $(call stamp,build/cuda,$(NVCC_ID))
 STAMPS := build/ncard build/arch build/cuda build/model
 
-bin/q35_test: tools/q35_test.cpp src/q35_shape.hpp src/q35_gguf.hpp src/card_split.hpp src/model.hpp src/gguf.cpp src/gguf.hpp
+bin/q35_test: tools/q35_test.cpp src/q35_shape.hpp src/q35_gguf.hpp src/q35_rows.hpp src/card_split.hpp src/model.hpp src/gguf.cpp src/gguf.hpp
 	mkdir -p bin && $(CXX) -O2 -std=c++17 -Wall -Wextra -DFNX_27B=0 -DFNX_35B=1 -DFNX_NCARD=3 \
 	    -o $@ tools/q35_test.cpp src/gguf.cpp -pthread
 
