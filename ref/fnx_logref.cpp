@@ -124,6 +124,12 @@ int main(int argc, char** argv) {
             cp.n_threads = cp.n_threads_batch = n;
         }
         cp.n_ctx = (uint32_t) (prompt.size() + N + 16);
+        // FNX_LOGREF_CTX: a larger requested context, to measure the reference's own sensitivity to it
+        if (const char* c = std::getenv("FNX_LOGREF_CTX")) {
+            const long v = std::strtol(c, nullptr, 10);
+            if (v < (long) cp.n_ctx || v > 1048576) throw std::runtime_error("FNX_LOGREF_CTX: at least prompt + N + 16");
+            cp.n_ctx = (uint32_t) v;
+        }
         apply_yarn(cp);   // a scaled build's teacher
         // FNX_LOGREF_UBATCH: the prompt's batch size (1: the prompt through the decode path, token by token)
         cp.n_batch = cp.n_ubatch = std::getenv("FNX_LOGREF_UBATCH") ? std::atoi(std::getenv("FNX_LOGREF_UBATCH")) : 512;
