@@ -5,6 +5,15 @@
 
 namespace fnx {
 
+#if FNX_35B
+constexpr int NCARD_MAX = q35::cards;
+constexpr bool ncard_ok(int n) { return n == q35::cards; }
+constexpr int vhead_card(int, int v) { return q35::balanced.value_owner(v); }
+constexpr int khead_first(int, int c) { return q35::balanced.key(c).lo; }
+constexpr int khead_count(int, int c) { return q35::balanced.key(c).size(); }
+constexpr int ff_lo(int, int c) { return q35::balanced.ff_slice(c).lo; }
+constexpr int ff_hi(int, int c) { return q35::balanced.ff_slice(c).hi; }
+#else
 // the counts the shapes allow: the query heads (NQH) split evenly, so do the value heads (NVH), every card gets at
 // least one 32-value FF block, and every card is a CUDA peer of every other (the prompt path's attention exchange
 // writes into every card; CUDA allows eight peer connections a card on PCIe, so nine cards at most, and nine fails the
@@ -85,5 +94,26 @@ static_assert(split_check::matches(split_check::K2, split_check::V2, split_check
 static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
 static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_ok(8) && !ncard_ok(5) && !ncard_ok(7) && !ncard_ok(9),
               "the supported counts are 2, 3, 4, 6 and 8 (the Makefile's list)");
+#endif
+
+// Ring slots have a uniform stride; final projection outputs are packed at each owner's live width.
+#if defined(__CUDACC__)
+#define FNX_SPLIT_HD __host__ __device__
+#else
+#define FNX_SPLIT_HD
+#endif
+#if FNX_35B
+constexpr int Q_CARD_CAP = q35::query_capacity;
+FNX_SPLIT_HD constexpr int qhead_first(int c) {
+    return c == 0 ? 0 : c == 1 ? q35::balanced.q[1] : c == 2 ? q35::balanced.q[2] : NQH;
+}
+FNX_SPLIT_HD constexpr int qhead_owner(int h) { return h < qhead_first(1) ? 0 : h < qhead_first(2) ? 1 : 2; }
+#else
+constexpr int Q_CARD_CAP = NQH / NCARD;
+FNX_SPLIT_HD constexpr int qhead_first(int c) { return c * Q_CARD_CAP; }
+FNX_SPLIT_HD constexpr int qhead_owner(int h) { return h / Q_CARD_CAP; }
+#endif
+FNX_SPLIT_HD constexpr int qhead_count(int c) { return qhead_first(c + 1) - qhead_first(c); }
+#undef FNX_SPLIT_HD
 
 }  // namespace fnx

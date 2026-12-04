@@ -18,7 +18,9 @@ namespace {
 // CTAs with smaller, more even down-row groups. Quantization groups are
 // formed later from the completed row-indexed partials, after grid_sync.
 constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL;
-#if FNX_ARCH == 70 && !FNX_27B && FNX_NCARD == 3
+#if FNX_35B
+constexpr int H_RPG = 68;
+#elif FNX_ARCH == 70 && !FNX_27B && FNX_NCARD == 3
 constexpr int H_RPG = 84;
 #else
 constexpr int H_RPG = 96;

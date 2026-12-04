@@ -45,7 +45,9 @@ struct Tensor {
 
 class Gguf {
 public:
-    explicit Gguf(const std::string& first_shard);   // finds the other "-0000N-of-0000M" shards beside it
+    // HEADER indexes metadata and tensor descriptors of a prefix, without exposing any tensor data.
+    enum class Read { FULL, HEADER };
+    explicit Gguf(const std::string& first_shard, Read read = Read::FULL);
     ~Gguf();
     const Tensor& t(const std::string& name) const;          // throws when missing
     const Tensor* find(const std::string& name) const;
@@ -80,7 +82,8 @@ private:
     std::map<std::string, std::vector<std::string>> str_arrays_;
 #endif
     std::set<std::string> keys_;
-    void load_shard(const std::string& path, bool meta);
+    void load_shard(const std::string& path, bool meta, Read read);
+    void close_shards();
 };
 
 // Reads groups of tensors (a layer's, say) into host buffers ahead of the threads that slice them, in the order they

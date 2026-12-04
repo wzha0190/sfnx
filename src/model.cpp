@@ -1,6 +1,7 @@
 #include "model.hpp"
 #include "card_check.hpp"
 #include "env.hpp"
+#include "q35_gguf.hpp"
 #include "rope_gguf.hpp"
 
 #include "store.hpp"
@@ -1186,6 +1187,13 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
 Mtp::~Mtp() { free_mtp_cards(cards); }
 
 Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
+#if FNX_35B
+    q35::check_q4(g, q35::Model::trunk);
+    throw std::runtime_error("35b: metadata passed, but accelerator loading is not enabled");
+#else
+    if (q35::select(g) != q35::Model::other)
+        throw std::runtime_error("35b: this binary does not run the selected 35B input; use the CPU metadata check");
+#endif
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
         int ndev = 0;
@@ -1356,8 +1364,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         cw.k0 = kparts[c][0];
         cw.nk = kparts[c][1];
         cw.vheads = vparts[c];
-        cw.q0 = c * (NQH / NCARD);
-        cw.nq = NQH / NCARD;
+        cw.q0 = qhead_first(c);
+        cw.nq = qhead_count(c);
         cw.kv0 = cw.q0 / (NQH / NKVH);
         cw.nkv = (cw.q0 + cw.nq - 1) / (NQH / NKVH) - cw.kv0 + 1;
         cw.ff0 = ffparts[c][0];

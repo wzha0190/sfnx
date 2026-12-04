@@ -46,8 +46,13 @@ namespace {
 struct Cur {
     const uint8_t* p;
     const uint8_t* end;
+    uint64_t remaining() const { return (uint64_t) (end - p); }
+    void skip(uint64_t n) {
+        if (n > remaining()) throw std::runtime_error("gguf: truncated header");
+        p += n;
+    }
     template <typename T> T get() {
-        if (p + sizeof(T) > end) throw std::runtime_error("gguf: truncated header");
+        if (sizeof(T) > remaining()) throw std::runtime_error("gguf: truncated header");
         T v;
         std::memcpy(&v, p, sizeof(T));
         p += sizeof(T);
@@ -55,7 +60,7 @@ struct Cur {
     }
     std::string str() {
         const uint64_t n = get<uint64_t>();
-        if (p + n > end) throw std::runtime_error("gguf: truncated string");
+        if (n > remaining()) throw std::runtime_error("gguf: truncated string");
         std::string s((const char*) p, n);
         p += n;
         return s;
@@ -88,42 +93,51 @@ int64_t read_int(Cur& c, uint32_t t) {
 }
 }  // namespace
 
-Gguf::Gguf(const std::string& first) {
-    std::smatch m;
-    static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
-    if (std::regex_match(first, m, split)) {
-        const int n = std::stoi(m[4]);
-        for (int i = 1; i <= n; ++i) {
-            char num[8];
-            std::snprintf(num, sizeof num, "%05d", i);
-            load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
+Gguf::Gguf(const std::string& first, Read read) {
+    try {
+        std::smatch m;
+        static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
+        if (read == Read::FULL && std::regex_match(first, m, split)) {
+            const int n = std::stoi(m[4]);
+            for (int i = 1; i <= n; ++i) {
+                char num[12];
+                std::snprintf(num, sizeof num, "%05d", i);
+                load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1, read);
+            }
+        } else {
+            load_shard(first, true, read);
         }
-    } else {
-        load_shard(first, true);
+    } catch (...) {
+        close_shards();
+        throw;
     }
 }
 
-Gguf::~Gguf() {
+Gguf::~Gguf() { close_shards(); }
+void Gguf::close_shards() {
     for (Map& mp : maps_) {
         if (mp.base) munmap(mp.base, mp.size);
         if (mp.fd >= 0) close(mp.fd);
     }
 }
 
-void Gguf::load_shard(const std::string& path, bool meta) {
-    Map mp;
+void Gguf::load_shard(const std::string& path, bool meta, Read read) {
+    maps_.emplace_back();
+    Map& mp = maps_.back();
     mp.path = path;
     mp.fd = open(path.c_str(), O_RDONLY);
     if (mp.fd < 0) throw std::runtime_error("gguf: cannot open " + path);
     struct stat st;
-    fstat(mp.fd, &st);
+    if (fstat(mp.fd, &st) || st.st_size <= 0) throw std::runtime_error("gguf: cannot size " + path);
     mp.size = (size_t) st.st_size;
     mp.base = mmap(nullptr, mp.size, PROT_READ, MAP_SHARED, mp.fd, 0);
-    if (mp.base == MAP_FAILED) throw std::runtime_error("gguf: mmap failed for " + path);
-    maps_.push_back(mp);
+    if (mp.base == MAP_FAILED) {
+        mp.base = nullptr;
+        throw std::runtime_error("gguf: mmap failed for " + path);
+    }
     Cur c{(const uint8_t*) mp.base, (const uint8_t*) mp.base + mp.size};
     if (c.get<uint32_t>() != 0x46554747u) throw std::runtime_error("gguf: bad magic in " + path);
-    c.get<uint32_t>();
+    if (c.get<uint32_t>() != 3 && read == Read::HEADER) throw std::runtime_error("gguf: expected v3 header");
     const uint64_t n_t = c.get<uint64_t>(), n_kv = c.get<uint64_t>();
     uint64_t align = 32;
     for (uint64_t i = 0; i < n_kv; ++i) {
@@ -137,6 +151,7 @@ void Gguf::load_shard(const std::string& path, bool meta) {
             const uint32_t et = c.get<uint32_t>();
             const uint64_t n = c.get<uint64_t>();
             if (et == 8) {
+                if (n > c.remaining() / 8) throw std::runtime_error("gguf: truncated array " + key);
 #if FNX_27B   // the tokenizer's tokens: the 27B finds its image-pad token there (Flash-Next's GGUF names it)
                 if (meta && key == "tokenizer.ggml.tokens") {
                     std::vector<std::string> v(n);
@@ -148,12 +163,13 @@ void Gguf::load_shard(const std::string& path, bool meta) {
             } else {
                 const int sz = scalar_size(et);
                 if (sz < 0) throw std::runtime_error("gguf: nested array in " + key);
+                if (n > c.remaining() / (uint64_t) sz) throw std::runtime_error("gguf: truncated array " + key);
                 if (meta && et != 6 && et != 12) {
                     std::vector<int64_t> v(n);
                     for (uint64_t k = 0; k < n; ++k) v[k] = read_int(c, et);
                     int_arrays_[key] = std::move(v);
                 } else {
-                    c.p += n * (uint64_t) sz;
+                    c.skip(n * (uint64_t) sz);
                 }
             }
         } else if (vt == 6) {
@@ -201,12 +217,12 @@ void Gguf::load_shard(const std::string& path, bool meta) {
         for (int d = 0; d < 4; ++d)
             if (__builtin_mul_overflow(n_el, (uint64_t) t.ne[d], &n_el))
                 throw std::runtime_error("gguf: tensor " + t.name + "'s element count overflows in " + path);
-        if (__builtin_mul_overflow(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
+        if (t.ne[0] % ti.block || __builtin_mul_overflow(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
             __builtin_add_overflow(data0, offs[i], &end) || __builtin_add_overflow(end, nbytes, &end) ||
-            end > mp.size)
-            throw std::runtime_error("gguf: tensor " + t.name + " runs past the end of " + path);
+            (read == Read::FULL && end > mp.size))
+            throw std::runtime_error("gguf: invalid size or extent for tensor " + t.name + " in " + path);
         t.nbytes = (size_t) nbytes;
-        t.data = (const uint8_t*) mp.base + data0 + offs[i];
+        if (read == Read::FULL) t.data = (const uint8_t*) mp.base + data0 + offs[i];
         t.shard = (int) maps_.size() - 1;
         t.offset = data0 + offs[i];
         tensors_[t.name] = t;

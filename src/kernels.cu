@@ -481,7 +481,7 @@ __global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* k
 // [0, pos0 + t] (len: the context over ATT_SPLITS, rounded up to ATT_CH) in chunks of ATT_CH, for the local q heads
 // of that KV head, with an online softmax; it writes each head's running max, sum and HD accumulators. The combine
 // (block per local head and row) weighs the splits by exp(max_s - max), divides, and applies sigmoid(gate).
-constexpr int ATT_SPLITS = 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK, ATT_OWN = NQH / NCARD;
+constexpr int ATT_SPLITS = 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK, ATT_CAP = Q_CARD_CAP;
 constexpr int ATT_ROWS = 64;   // rows the attention's scratch and merge ring hold (a prompt group; windows use MAXT)
 struct AttPart {
     float m, z;
@@ -623,20 +623,20 @@ __device__ __forceinline__ void att_merge(float& m, float& z, float& a, float m2
     m = mn;
 }
 
-// the cards' partials reduced onto each head's card (chunk c: heads [ATT_OWN c, ATT_OWN (c + 1))) in NCARD - 1 hops on
+// the cards' partials reduced onto each head's card (chunk c: heads [qhead_first(c), qhead_first(c + 1))) in NCARD - 1 hops on
 // the ring: card g sends its partial of chunk g - 1 to g + 1; each card after merges its own into it and sends it on,
-// until the chunk's card, which merges its own last and applies the gate: out[t][h - ATT_OWN g] for its heads. fp32 LL
+// until the chunk's card, which merges its own last and applies the gate into packed local heads. fp32 LL
 // words, one receive slot per hop.
 __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, const float* part, float* out, int T,
                                                   const unsigned* tagp, int call) {
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
-    const int g = r.card, i = threadIdx.x, hl = blockIdx.x, t = blockIdx.y;   // head hl of a chunk (0..ATT_OWN-1), row t
+    const int g = r.card, i = threadIdx.x, hl = blockIdx.x, t = blockIdx.y;
     constexpr int W = HD + 2;
-    const size_t slot_sz = (size_t) ATT_ROWS * ATT_OWN * W, set_sz = (NCARD - 1) * slot_sz;
+    const size_t slot_sz = (size_t) ATT_ROWS * ATT_CAP * W, set_sz = (NCARD - 1) * slot_sz;
     unsigned long long* in = (unsigned long long*) r.in + (tag & 1) * set_sz;
     unsigned long long* nin = (unsigned long long*) r.next_in + (tag & 1) * set_sz;
-    auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
-    auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k]; };
+    auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_CAP + hl) * W + k; };
+    auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + qhead_first(chunk) + hl) * W + k]; };
     auto put = [&](unsigned long long* p, float v) {
         *(volatile unsigned long long*) p = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
     };
@@ -653,16 +653,19 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
     // hop 1: my partial of chunk g - 1
     {
         const int c = (g + NCARD - 1) % NCARD;
-        put(word(nin, 0, i), mine(c, i));
-        if (i == 0) {
-            put(word(nin, 0, HD), mine(c, HD));
-            put(word(nin, 0, HD + 1), mine(c, HD + 1));
+        if (hl < qhead_count(c)) {
+            put(word(nin, 0, i), mine(c, i));
+            if (i == 0) {
+                put(word(nin, 0, HD), mine(c, HD));
+                put(word(nin, 0, HD + 1), mine(c, HD + 1));
+            }
         }
     }
     // hop s + 1: chunk g - 1 - s from g - 1, merged with mine, on towards its card
 #pragma unroll
     for (int s = 1; s < NCARD - 1; ++s) {
         const int c = (g + 2 * NCARD - 1 - s) % NCARD;
+        if (hl >= qhead_count(c)) continue;  // all threads agree; the preceding card skipped this same head
         float m = take(word(in, s - 1, HD)), z = take(word(in, s - 1, HD + 1)), a = take(word(in, s - 1, i));
         att_merge(m, z, a, mine(c, HD), mine(c, HD + 1), mine(c, i));
         put(word(nin, s, i), a);
@@ -672,11 +675,11 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
         }
     }
     // my chunk: the others' merged partial, then mine; the gate
-    {
+    if (hl < qhead_count(g)) {
         float m = take(word(in, NCARD - 2, HD)), z = take(word(in, NCARD - 2, HD + 1)), a = take(word(in, NCARD - 2, i));
         att_merge(m, z, a, mine(g, HD), mine(g, HD + 1), mine(g, i));
-        const int hg = g * ATT_OWN + hl;
-        out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+        const int hg = qhead_first(g) + hl;
+        out[((size_t) t * qhead_count(g) + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
     }
 }
 
@@ -1271,7 +1274,7 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
 }
 
 size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }
-size_t att_ring_words() { return (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2); }
+size_t att_ring_words() { return (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_CAP * (HD + 2); }
 int attn_rows() { return ATT_ROWS; }
 int kv_rows_per_card(int n_ctx) { return (n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4; }
 
@@ -1287,7 +1290,7 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     cudaStream_t s = (cudaStream_t) st;
     k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
-    k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    k_att_merge<<<dim3(ATT_CAP, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn");
 }
 
@@ -1308,11 +1311,11 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
     cudaStream_t s = (cudaStream_t) st;
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
-    k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    k_att_merge<<<dim3(ATT_CAP, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn finish");
 }
 
-size_t attn_prompt_block_floats(int C) { return (size_t) C * ATT_OWN * AP_W; }
+size_t attn_prompt_block_floats(int C) { return (size_t) C * ATT_CAP * AP_W; }
 
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells,
                  const int* n_cells, int card, int C, int r0, int T, float* part, void* st) {
@@ -1324,7 +1327,7 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
 }
 
 void attn_prompt_merge(const float* own, const float* recv, const float* qg, float* out, int C, int card, void* st) {
-    k_pf_attn_merge<<<dim3(C, ATT_OWN), HD, 0, (cudaStream_t) st>>>(own, recv, qg, out, C, card);
+    k_pf_attn_merge<<<dim3(C, qhead_count(card)), HD, 0, (cudaStream_t) st>>>(own, recv, qg, out, C, card);
     ck_launch("attn_prompt_merge");
 }
 
