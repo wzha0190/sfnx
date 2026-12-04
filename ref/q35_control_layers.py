@@ -24,7 +24,7 @@ for layer in (0, 1, 2):
     )})
 ROWS.update({f"l_last-{i}": HC * N for i in (0, 1, 2, 3, 39)})
 QSA = {"hc_mixed-3": N, "Qcur_full-3": 8192, "Qcur_normed-3": 4096, "Kcur_normed-3": 512,
-       "kqv_out-3": 4096, "attn_gated-3": 4096, "attn_output-3": N, "ffn_out-3": N}
+       "attn_gated-3": 4096, "attn_output-3": N, "ffn_out-3": N}
 
 
 def read_ref(path, ids, width):

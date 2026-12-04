@@ -1,13 +1,17 @@
 """Replay layer 3 attention on its captured native input below the QSA budget."""
 
 import argparse
+import itertools
 import json
+from pathlib import Path
 
 import numpy as np
 from gguf import GGUFReader, dequantize
 
+from q35_control_layers import read_ref
 from q35_gdn_precision import cast, norm, sigmoid
 from q35_layer_cmp import grouped, score
+from refio import tokens
 
 
 def rotary(x, base, nr):
@@ -20,11 +24,48 @@ def rotary(x, base, nr):
     return x
 
 
+def replay_ref(directory, ids, nq, nkv, hd, nr, base, scale, vw):
+    """Numerical probes, not a bitwise emulation of ggml's tiling or partial order."""
+    rows = len(ids)
+    mask = np.arange(rows)[None, :] <= np.arange(rows)[:, None]
+    result = {}
+    for width in (1, 512):
+        ref = read_ref(directory / f"control-cuda-{width}.bin", ids, width)
+        q = rotary(ref["Qcur_normed-3"].reshape(rows, nq, hd).copy(), base, nr)
+        k = rotary(ref["Kcur_normed-3"].reshape(rows, nkv, hd).copy(), base, nr)
+        values = (cast(ref["hc_mixed-3.attn"], "q8_1") @ vw.T).reshape(rows, nkv, hd)
+        keys, values = (np.repeat(cast(a, "f16"), nq // nkv, axis=1) for a in (k, values))
+        gate = sigmoid(ref["Qcur_full-3"].reshape(rows, nq, 2, hd)[:, :, 1])
+        result[width] = {}
+        # The pinned CUDA FA implementation can scale and cast Q, and
+        # keeps its exp argument 3*ln(2) below the running maximum.
+        for qfmt, offset, accum in itertools.product(("f32", "f16"), (None, 0., 3 * .6931), ("f32", "f16")):
+            z = np.einsum("thd,shd->ths", cast(q * scale, qfmt), keys)
+            z = np.where(mask[:, None, :], z, -np.inf)
+            p = np.exp(z - z.max(axis=-1, keepdims=True) - (offset or 0))
+            denom = p.sum(axis=-1, keepdims=True)
+            if offset is not None:
+                p = cast(p, "f16")
+            if accum == "f32":
+                y = np.einsum("ths,shd->thd", p, values)
+            else:
+                y = np.zeros((rows, nq, hd), np.float32)
+                for j in range(rows):
+                    y = cast(y + p[:, :, j, None] * values[j], "f16")
+            out = (y / denom * gate).reshape(rows, -1)
+            result[width][f"{qfmt}/{offset}/{accum}"] = score(ref["attn_gated-3"], out)
+    return result
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("model")
     p.add_argument("native", help="width-1 native check dump using unscaled text RoPE")
+    p.add_argument("--reference", type=Path, help="replay captured Volta Q/K from this directory too")
+    p.add_argument("--prompt", help="token fixture required with --reference")
     args = p.parse_args()
+    if bool(args.reference) != bool(args.prompt):
+        p.error("--reference and --prompt must be used together")
     reader = GGUFReader(args.model)
     weights = {t.name: t for t in reader.tensors}
 
@@ -77,6 +118,11 @@ def main():
             result[f"{name}_{mode}_cache"] = {"output": score(dump["mixer_out-3"], output)}
             if "tapped" in paths:
                 result[f"{name}_{mode}_cache"]["gated"] = score(gated, mixed)
+    if args.reference:
+        ids = tokens(args.prompt)
+        if len(ids) != len(x):
+            raise ValueError("reference prompt length differs from native dump")
+        result["volta_controls"] = replay_ref(args.reference, ids, nq, nkv, hd, nr, base, scale, w("v"))
     print(json.dumps(result, indent=2, allow_nan=False))
 
 
