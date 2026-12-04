@@ -64,7 +64,7 @@ static double median(std::vector<double> v) {
 // the reference prompt (through the prompt path when prefill, else in windows of MAXT), then the continuation of
 // REF.lgr in windows of T: the top 64 logits of each step to OUT.lgr (fnx_logref's format)
 static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, const char* ref_path, int T, const char* out_path,
-                      bool prefill, int read_rows = fnx::MAXT) {
+                      bool prefill, int read_rows = fnx::MAXT, bool split = false) {
     const std::vector<int> prompt = ref_tokens(prompt_path);
     if (prompt.empty()) { std::fprintf(stderr, "logits needs prompt tokens\n"); return 2; }
     if (T < 1 || T > fnx::MAXT) { std::fprintf(stderr, "T: 1..%d\n", fnx::MAXT); return 2; }
@@ -161,7 +161,12 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
     // the prompt: its last window's last row is step 0. FNX_PREFILL=1: all but its last token through the batched path
     if (prefill) {
         const auto t0 = std::chrono::steady_clock::now();
-        e.prefill(std::vector<int>(feed.begin(), feed.end() - 1));
+        auto begin = feed.begin();
+        if (split && feed.size() > 258) {
+            e.prefill(std::vector<int>(begin, begin + 257));
+            begin += 257;
+        }
+        e.prefill(std::vector<int>(begin, feed.end() - 1));
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "prefill: %zu tokens in %.2f s (%.0f tok/s)\n", feed.size() - 1, s, (feed.size() - 1) / s);
         e.window({feed.back()});
@@ -1012,12 +1017,13 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             std::string prompt, ref, read, out, extra;
             int verify = 0;
             if (!(s >> prompt >> ref >> read >> verify >> out) || (s >> extra) ||
-                (read != "prefill" && read != "single" && read != "window"))
+                (read != "prefill" && read != "prefill-split" && read != "single" && read != "window"))
                 throw std::runtime_error("logits-list: invalid case " + std::to_string(n + 1));
             e.reset();
             std::fprintf(stderr, "logits-list: %s (read %s, verify %d) -> %s\n", prompt.c_str(), read.c_str(), verify, out.c_str());
-            const int status = run_logits(m, e, prompt.c_str(), ref.c_str(), verify, out.c_str(), read == "prefill",
-                                          read == "single" ? 1 : fnx::MAXT);
+            const int status = run_logits(m, e, prompt.c_str(), ref.c_str(), verify, out.c_str(),
+                                          read == "prefill" || read == "prefill-split",
+                                          read == "single" ? 1 : fnx::MAXT, read == "prefill-split");
             if (status != 0) return status;
             ++n;
         }
@@ -1032,12 +1038,18 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                 const auto& p = prompts[prompt];
                 e.prefill(std::vector<int>(p.begin(), p.end() - 1));
             };
-            std::vector<float> gold[2], batch[2];
+            std::vector<float> gold[2];
             int greedy[2];
             for (int i = 0; i < 2; ++i) {
                 prepare(0, i);
+                const auto cache = e.save_state(true);
                 greedy[i] = e.window({prompts[i].back()}).front();
                 gold[i] = e.last_logits(1);
+                e.reset();
+                e.load_state(*cache);
+                if (e.window({prompts[i].back()}).front() != greedy[i] || e.last_logits(1) != gold[i])
+                    throw std::runtime_error("cache check: save/reset/load changed vocabulary logits");
+                std::fprintf(stderr, "cache check: prompt %d full vocabulary exact\n", i);
             }
             const int lane1 = e.add_lane();
             const int nv = m.vocab;
@@ -1061,9 +1073,8 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                     std::fprintf(stderr, "lane check: order %d, lane %d, top1 %d (alone %d), max |delta| %.6g\n",
                                  order, lane, next[row], greedy[i], delta);
                     if (next[row] != greedy[i]) throw std::runtime_error("lane check: batched greedy token differs");
-                    if (!order) batch[i].assign(s, s + nv);
-                    else if (!std::equal(s, s + nv, batch[i].begin()))
-                        throw std::runtime_error("lane check: swapping batch rows changed vocabulary logits");
+                    if (delta != 0.f)
+                        throw std::runtime_error("lane check: batching or swapping rows changed vocabulary logits");
                 }
             }
         }
