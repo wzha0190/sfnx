@@ -44,7 +44,8 @@ def measure(args, messages, ids, ready):
     sfnx = args.backend == "sfnx"
     if sfnx:
         body = dict(model=args.model, messages=messages, max_tokens=GEN, stream=True, temperature=0,
-                    stream_options={"include_usage": True}, strata_checkpoint=False, seed=42,
+                    stream_options={"include_usage": True}, strata_checkpoint=False, seed=42, repeat_penalty=1,
+                    frequency_penalty=0, presence_penalty=0,
                     chat_template_kwargs={"enable_thinking": False})
         endpoint = "/v1/chat/completions"
     else:
@@ -89,8 +90,11 @@ def measure(args, messages, ids, ready):
     completion_n = timings["predicted_n"]
     if prompt_n != len(ids) or completion_n != GEN:
         raise RuntimeError(f"wrong token counts: prompt {prompt_n} != {len(ids)} or decode {completion_n} != {GEN}")
-    if sfnx and (not usage or usage["completion_tokens"] != GEN or usage["prompt_tokens"] != len(ids)):
-        raise RuntimeError("usage and timings disagree")
+    if sfnx:
+        if not usage or usage["completion_tokens"] != GEN or usage["prompt_tokens"] != len(ids):
+            raise RuntimeError("usage and timings disagree")
+        if usage.get("prompt_tokens_details", {}).get("cached_tokens", 0) != timings.get("cache_n", 0):
+            raise RuntimeError("usage and timings disagree on cache")
     return dict(prompt_n=prompt_n, cache_n=timings.get("cache_n", 0), generated=completion_n,
                 server_prefill_tok_s=timings["prompt_per_second"], server_decode_tok_s=timings["predicted_per_second"],
                 ttft_s=stamps[0]-started, decode_start_s=stamps[0], decode_last_s=stamps[-1],
@@ -127,6 +131,8 @@ def main():
             if any(r["cache_n"] for r in runs):
                 raise RuntimeError(f"{label}: unexpected prefix reuse; cannot accept as an uncached trial")
             overlap = min(r["decode_last_s"] for r in runs) - max(r["decode_start_s"] for r in runs)
+            if count > 1 and overlap <= 0:
+                raise RuntimeError(f"{label}: the two requests did not overlap")
             total = max(r["decode_last_s"] for r in runs) - min(r["decode_start_s"] for r in runs)
             results.append(dict(requests=runs, median_ttft_s=statistics.median(r["ttft_s"] for r in runs),
                                 decode_span_tok_s=sum(r["generated"]-1 for r in runs)/total, overlap_s=overlap))

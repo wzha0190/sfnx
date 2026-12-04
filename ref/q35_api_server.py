@@ -38,13 +38,16 @@ def main():
                    "--no-warmup"]
         if mode == "none":
             control += ["--override-tensor", r"^per_layer_token_embd\.weight$=CPU"]
+            env["CUDA_VISIBLE_DEVICES"] = "0"
+        if mode == "tensor":
+            control += ["-fa", "on", "--fit", "off"]
     else:
         config = a.evidence / "sfnx-hot-config.json"
         with config.open("x") as f:
             json.dump(dict(exe="bin/sfnx", cwd=str(work), tokenizer=str(a.stage / "q35-tokenizer"),
                            args=["--native", str(a.model), "--max-context", "4096",
                                  "--spec", "0", "--lookup", "0", "--conversation-cache-mib", "0"],
-                           model_name=ALIAS, parallel=2, api_monitor=False), f)
+                           model_name=ALIAS, parallel=2, api_monitor=False, repeat_stop_tokens=0), f)
         control = [sys.executable, "-B", "-m", "front.server", "--engine", "sfnx", "--config", str(config),
                    "--host", "127.0.0.1", "--port", str(PORT), "--no-api-key", "--no-fit-max-tokens"]
     def stop(signum, _):
