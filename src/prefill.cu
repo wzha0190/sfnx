@@ -383,6 +383,7 @@ struct Engine::Pf {
     bool f16acc = false;
 #if FNX_35B
     cublasHandle_t q35_hc_blas = nullptr;
+    float* q35_hc_bf16_scratch = nullptr;
 #endif
     // a pass's chunks: what a chunk carries from one layer, or one half, to the next (R, ctl, bo_f, inj_f, bo_a, inj_a
     // above point at the chunk's while it runs; [0] are those)
@@ -511,6 +512,13 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
 #if FNX_35B
     if (!w_down.bf16 || !w_up.bf16 || (w_inj && w_inj != w_down.bf16 + (size_t) LR * D))
         throw std::runtime_error("35b: prefill HC needs BF16 down[/inject] and up");
+    if (p.q35_hc_bf16_scratch) {
+        q35_hc_bf16(R, bo, inj_prev, w_norm, w_down, w_up, w_inj ? inject : nullptr, mixed,
+                    p.q35_hc_bf16_scratch, eps, C, s);
+        k_f32_f16<<<grid_for((size_t) C * N), 256, 0, s>>>(mixed, (size_t) C * N, p.xh);
+        ckc(cudaGetLastError(), "35b BF16 HC mixed to F16");
+        return;
+    }
     static_assert((size_t) (LR + HC) * D * 2 <= PF_WH, "F32 HC staging in the FP16 buffer");
     float* wf = reinterpret_cast<float*>(p.wh);
     const bool fused = p.q35_hc_blas && w_inj && C > 8;
@@ -781,6 +789,8 @@ void Engine::prefill_alloc() {
         if (w.q35_rec_q8k)
             p->q35_rec_q8k = palloc<uint8_t>((size_t) pf_c_ *
                 ((w.q35_qkvz_q8k ? N : w.nv() * HS) / 256) * Q35_Q8K_BLOCK_BYTES);
+        if (env_flag("FNX_Q35_HC_BF16"))
+            p->q35_hc_bf16_scratch = palloc<float>(q35_hc_bf16_floats(pf_c_));
         if (b.q35_mmq_trunk || env_flag("FNX_Q35_PREFILL_MMQ")) {
             const int cols = std::max({N, w.ssm_pack_cols, TOPK * w.ff_pack_cols});
             p->q35_mmq = palloc<uint8_t>((size_t) pf_c_ * cols / 32 * Q35_MMQ_GROUP_BYTES);

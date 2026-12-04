@@ -1088,6 +1088,100 @@ void q35_qkvz_q8k(const DW& w, const float* x, void* packed, float* out, int row
     ck_launch("35b QKVZ K-block x Q8_K");
 }
 
+// Keep the F32 normalized residual for the gate, but round the two dot
+// operands as the CPU BF16 path does. Volta has no native BF16 dot.
+__device__ float q35_bf16_rne(float x) {
+    const unsigned u = __float_as_uint(x);
+    return __uint_as_float((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+}
+
+__global__ void k_q35_hc_bf16_norm(float* residual, const float* branch, const float* inject,
+                                   const float* gamma, float eps, float* xn) {
+    const int row = blockIdx.x, stream = blockIdx.y, tid = threadIdx.x;
+    auto* r = residual + (size_t) row * D + stream * N;
+    auto* x = xn + (size_t) row * D + stream * N;
+    float a[N / 256];
+    double squares = 0.;
+    const float g = branch ? 2.f / __fadd_rn(1.f, expf(-inject[row * HC + stream] / HC)) : 0.f;
+    for (int k = 0; k < N / 256; ++k) {
+        const int i = k * 256 + tid;
+        const float y = branch ? __fadd_rn(r[i], __fmul_rn(g, branch[(size_t) row * N + i])) : r[i];
+        if (branch) r[i] = y;
+        a[k] = y;
+        squares += double(__fmul_rn(y, y));
+    }
+    for (int off = 16; off; off /= 2) squares += __shfl_xor_sync(0xffffffff, squares, off);
+    __shared__ double sums[8];
+    __shared__ float scale;
+    if (!(tid % 32)) sums[tid / 32] = squares;
+    __syncthreads();
+    if (!tid) {
+        squares = 0.;
+        for (int k = 0; k < 8; ++k) squares += sums[k];
+        scale = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(float(squares / N), eps)));
+    }
+    __syncthreads();
+    for (int k = 0; k < N / 256; ++k) {
+        const int i = k * 256 + tid;
+        x[i] = __fmul_rn(__fmul_rn(a[k], scale), gamma[stream * N + i]);
+    }
+}
+
+// Four eight-lane F32 accumulators and the same reduction order as the
+// pinned AVX2 BF16 dot, independent of prompt chunk or decode lane count.
+__device__ float q35_hc_dot(const uint16_t* w, const float* x, int width, bool round) {
+    const int lane = threadIdx.x % 32;
+    float p = 0.f;
+    for (int i = lane; i < width; i += 32)
+        p = __fadd_rn(p, __fmul_rn(__uint_as_float(unsigned(w[i]) << 16), round ? q35_bf16_rne(x[i]) : x[i]));
+    for (int off = 16; off; off /= 2)
+        p = __fadd_rn(p, __shfl_xor_sync(0xffffffff, p, off));
+    return p;
+}
+
+__global__ void k_q35_hc_bf16_down(const uint16_t* w, const float* x, float* lo, float* inject, int count) {
+    const int o = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const int row = blockIdx.y;
+    if (o >= count) return;
+    const float p = q35_hc_dot(w + (size_t) o * D, x + (size_t) row * D, D, true);
+    if (!(threadIdx.x % 32)) {
+        if (o < LR) {
+            const float a = p / HC;
+            lo[(size_t) row * LR + o] = q35_bf16_rne(a / (1.f + expf(-a)));
+        } else inject[row * HC + o - LR] = p; // native scatter divides by HC
+    }
+}
+
+__global__ void k_q35_hc_bf16_up(const uint16_t* w, const float* x, const float* lo, float* mixed) {
+    const int o = (blockIdx.x * blockDim.x + threadIdx.x) / 32, row = blockIdx.y;
+    if (o >= N) return;
+    float m = 0.f;
+    for (int c = 0; c < HC; ++c) {
+        const int i = c * N + o;
+        const float p = q35_hc_dot(w + (size_t) i * LR, lo + (size_t) row * LR, LR, false);
+        m = __fadd_rn(m, __fmul_rn(x[(size_t) row * D + i], 1.f / (1.f + expf(-p))));
+    }
+    if (!(threadIdx.x % 32)) mixed[(size_t) row * N + o] = m / HC;
+}
+
+size_t q35_hc_bf16_floats(int rows) { return (size_t) rows * (D + LR); }
+
+void q35_hc_bf16(float* residual, const float* branch, const float* prev_inj, const float* norm,
+                 const Q8S& down, const Q8S& up, float* inject, float* mixed, float* scratch,
+                 float eps, int rows, void* st) {
+    if (!down.bf16 || !up.bf16 || !scratch || (branch && !prev_inj) || rows < 1 || rows > 512)
+        throw std::runtime_error("35b: invalid BF16 HC diagnostic shape");
+    const auto s = (cudaStream_t) st;
+    auto* lo = scratch + (size_t) rows * D;
+    const int count = LR + (inject ? HC : 0);
+    k_q35_hc_bf16_norm<<<dim3(rows, HC), 256, 0, s>>>(residual, branch, prev_inj, norm, eps, scratch);
+    ck_launch("35b BF16 HC normalize");
+    k_q35_hc_bf16_down<<<dim3((count + 7) / 8, rows), 256, 0, s>>>(down.bf16, scratch, lo, inject, count);
+    ck_launch("35b BF16 HC down");
+    k_q35_hc_bf16_up<<<dim3((N + 7) / 8, rows), 256, 0, s>>>(up.bf16, scratch, lo, mixed);
+    ck_launch("35b BF16 HC up");
+}
+
 struct Q35MmqGroup {
     int8_t qs[32];
     float d;
@@ -1348,7 +1442,11 @@ void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, 
 #if FNX_KPART == 3
 size_t hc_scratch_floats(int T) {
     const size_t lo = FNX_35B ? (size_t) T * LR : (size_t) T * LR / 4 + (size_t) T * LR / 32;
-    return (size_t) H_NS * T * H_ROWS + (size_t) T * H_NS + lo + 1;
+    const size_t fused = (size_t) H_NS * T * H_ROWS + (size_t) T * H_NS + lo;
+#if FNX_35B
+    if (env_flag("FNX_Q35_HC_BF16")) return std::max(fused, q35_hc_bf16_floats(T)) + 1;
+#endif
+    return fused + 1;
 }
 
 // FNX_HC1=R: windows of up to R rows (at most 8) take k_hc's one-barrier form (default 3: kbench 1-2 us faster a read at
@@ -1407,6 +1505,11 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
 #if FNX_35B
     if (!w_down.bf16 || !w_up.bf16 || (w_inj && w_inj != w_down.bf16 + (size_t) LR * D))
         throw std::runtime_error("35b: HC needs BF16 down[/inject] and up");
+    if (env_flag("FNX_Q35_HC_BF16")) {
+        q35_hc_bf16(R, bo, inj_prev, w_norm, w_down, w_up, w_inj ? inject : nullptr, mixed, scratch, eps, T, st);
+        if (q8) quantize_q8_1(mixed, q8, N, T, st);
+        return;
+    }
     a.lod = a.ssp + (size_t) T * H_NS;
 #else
     a.loq = (int8_t*) (a.ssp + (size_t) T * H_NS);
