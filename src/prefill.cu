@@ -740,7 +740,7 @@ void Engine::prefill_alloc() {
         p->inj_f = palloc<float>((size_t) pf_c_ * HC);
         p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
 #if FNX_35B
-        if (b.q35_mmq_trunk) {
+        if (b.q35_mmq_trunk || env_flag("FNX_Q35_PREFILL_MMQ")) {
             const int cols = std::max({N, w.ssm_pack_cols, TOPK * w.ff_pack_cols});
             p->q35_mmq = palloc<uint8_t>((size_t) pf_c_ * cols / 32 * Q35_MMQ_GROUP_BYTES);
         }
@@ -1173,7 +1173,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         p.att_pend = -1;
         pf_attn_finish(p, c, rows, j & 1, b.st);
 #if FNX_35B
-        pf_q35(p, w.L[l].wo, p.att, rows, p.boak[j], b.st);
+        if (p.q35_mmq && rows < 64)
+            q35_mmq_project(w.L[l].wo, p.att, w.nq * HD, nullptr, p.q35_mmq, p.boak[j], rows, b.st);
+        else pf_q35(p, w.L[l].wo, p.att, rows, p.boak[j], b.st);
 #else
         pf_dense(p, w.L[l].wo.s, N, w.nq * HD, p.att, rows, p.boak[j], N, b.st);
 #endif
@@ -1244,9 +1246,15 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
 #if FNX_35B
-                    pf_q35(p, L.wq, p.mixed, C, p.qg, s);
-                    pf_q35_xh(p, L.wk, C, p.k, NKVH * HD, s);
-                    pf_q35_xh(p, L.wv, C, p.v, NKVH * HD, s);
+                    if (p.q35_mmq && C < 64) {
+                        q35_mmq_project(L.wq, p.mixed, N, nullptr, p.q35_mmq, p.qg, C, s);
+                        q35_mmq_project(L.wk, p.mixed, N, nullptr, p.q35_mmq, p.k, C, s);
+                        q35_mmq_project(L.wv, p.mixed, N, nullptr, p.q35_mmq, p.v, C, s);
+                    } else {
+                        pf_q35(p, L.wq, p.mixed, C, p.qg, s);
+                        pf_q35_xh(p, L.wk, C, p.k, NKVH * HD, s);
+                        pf_q35_xh(p, L.wv, C, p.v, NKVH * HD, s);
+                    }
 #else
                     pf_dense(p, L.wq.s, NQH * 2 * HD, N, p.mixed, C, p.qg, NQH * 2 * HD, s);
                     pf_dense_xh(p, L.wk.s, NKVH * HD, N, C, p.k, NKVH * HD, s);
@@ -1278,7 +1286,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     } else {
                         if (!p.attn_dec) pf_attention(p, b, b.kc[l], b.vc[l], c, C, s);
 #if FNX_35B
-                        pf_q35(p, L.wo, p.att, C, p.bo_a, s);
+                        if (p.q35_mmq && C < 64)
+                            q35_mmq_project(L.wo, p.att, w.nq * HD, nullptr, p.q35_mmq, p.bo_a, C, s);
+                        else pf_q35(p, L.wo, p.att, C, p.bo_a, s);
 #else
                         pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s);
 #endif
@@ -1324,10 +1334,18 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
 #if FNX_35B
                 if (p.q35_mmq) {
+                    if (staging) throw std::runtime_error("35b: prompt MMQ requires directly resident experts");
                     q35_mmq_ffn(gu_e, down_e, L.gu_e_stride, L.down_e_stride, p.topi, p.mixed,
                                 p.q35_mmq, p.gu, p.part, w.ff_pack_at, C, s);
-                    q35_mmq_ffn(L.sh_gu, L.sh_down, 0, 0, nullptr, p.mixed, p.q35_mmq, p.shg,
-                                p.part + (size_t) P * N, w.ff_pack_at, C, s);
+                    if (C < 64) {
+                        q35_mmq_ffn(L.sh_gu, L.sh_down, 0, 0, nullptr, p.mixed, p.q35_mmq, p.shg,
+                                    p.part + (size_t) P * N, w.ff_pack_at, C, s);
+                    } else {
+                        pf_q35_xh(p, L.sh_gu, C, p.shg, 2 * ffs, s);
+                        q35_ff_half(p.shg, reinterpret_cast<uint16_t*>(p.xh), ffs, w.ff_pack_cols, w.ff_pack_at, C, s);
+                        pf_q35_xh(p, L.sh_down, C, p.part + (size_t) P * N, N, s);
+                    }
+                    if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                     return;
                 }
 #endif
