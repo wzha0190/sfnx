@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <regex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -79,27 +80,61 @@ static bool on_tensor(ggml_tensor* t, bool ask, void* user) {
     return true;
 }
 
-int main(int argc, char** argv) {
-    if (argc < 5) {
-        std::fprintf(stderr, "usage: fnx_ref MODEL.gguf OUT.bin REGEX \"prompt\"\n");
+static std::vector<llama_token> token_fixture(const char* path, int vocab) {
+    std::FILE* f = std::fopen(path, "rb");
+    if (!f) throw std::runtime_error("cannot open token fixture");
+    uint32_t size, dim;
+    int64_t count;
+    char name[6];
+    if (std::fread(&size, 4, 1, f) != 1 || size != sizeof name ||
+        std::fread(name, sizeof name, 1, f) != 1 || std::memcmp(name, "tokens", 6) ||
+        std::fread(&dim, 4, 1, f) != 1 || dim != 1 ||
+        std::fread(&count, 8, 1, f) != 1 || count < 1 || count > 4096) {
+        std::fclose(f);
+        throw std::runtime_error("invalid token fixture header");
+    }
+    std::vector<float> values((size_t) count);
+    const bool ok = std::fread(values.data(), 4, values.size(), f) == values.size() && std::fgetc(f) == EOF;
+    std::fclose(f);
+    if (!ok) throw std::runtime_error("truncated fixture or unexpected trailing data");
+    std::vector<llama_token> ids;
+    for (float value : values) {
+        if (!(value >= 0 && value < (float) vocab) || value != (float) (llama_token) value)
+            throw std::runtime_error("invalid token fixture ID");
+        ids.push_back((llama_token) value);
+    }
+    return ids;
+}
+
+int main(int argc, char** argv) try {
+    if (argc != 5 && !(argc == 6 && std::strcmp(argv[4], "--tokens") == 0)) {
+        std::fprintf(stderr, "usage: fnx_ref MODEL.gguf OUT.bin REGEX \"prompt\" | ... --tokens PROMPT.bin\n");
         return 2;
     }
     Ctx c{std::regex(argv[3]), std::fopen(argv[2], "wb")};
     if (!c.out) { std::perror(argv[2]); return 1; }
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 999;
+    const char* gpu = std::getenv("FNX_LOGREF_GPU");
+    mp.n_gpu_layers = gpu && !std::strcmp(gpu, "0") ? 0 : 999;
     llama_model* model = llama_model_load_from_file(argv[1], mp);
     if (!model) return 1;
     const llama_vocab* vocab = llama_model_get_vocab(model);
-    const std::string prompt = argv[4];
-    std::vector<llama_token> toks(prompt.size() + 8);
-    const int n = llama_tokenize(vocab, prompt.data(), (int32_t) prompt.size(), toks.data(), (int32_t) toks.size(), true, true);
-    if (n <= 0) { std::fprintf(stderr, "tokenize failed\n"); return 1; }
-    toks.resize((size_t) n);
+    std::vector<llama_token> toks;
+    if (argc == 6) {
+        toks = token_fixture(argv[5], llama_vocab_n_tokens(vocab));
+    } else {
+        const std::string prompt = argv[4];
+        toks.resize(prompt.size() + 8);
+        const int count = llama_tokenize(vocab, prompt.data(), (int32_t) prompt.size(), toks.data(), (int32_t) toks.size(), true, true);
+        if (count <= 0) throw std::runtime_error("tokenize failed");
+        toks.resize((size_t) count);
+    }
+    const int n = (int) toks.size();
     std::vector<float> tf(toks.begin(), toks.end());
     put(c.out, "tokens", {(int64_t) n}, tf);
     llama_context_params cp = llama_context_default_params();
+    if (const char* thr = std::getenv("FNX_LOGREF_THREADS")) cp.n_threads = cp.n_threads_batch = std::stoi(thr);
     cp.n_ctx = 4096;
     cp.n_batch = cp.n_ubatch = std::getenv("REF_UBATCH") ? std::atoi(std::getenv("REF_UBATCH")) : 512;
     cp.cb_eval = on_tensor;
@@ -127,4 +162,7 @@ int main(int argc, char** argv) {
     llama_free(ctx);
     llama_model_free(model);
     return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "fnx_ref: %s\n", e.what());
+    return 1;
 }
