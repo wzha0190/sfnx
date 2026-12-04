@@ -178,8 +178,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
 #if FNX_35B
         b->ssm_xq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(w.ssm_pack_cols));
         if (w.q35_rec_q8k) {
+            b->q35_qkvz_q8k = w.q35_qkvz_q8k;
             b->q35_rec_out = dalloc<float>((size_t) MAXT * w.nv() * HS);
-            b->q35_rec_q8k = dalloc<uint8_t>((size_t) MAXT * (w.nv() * HS / 256) * Q35_Q8K_BLOCK_BYTES);
+            const int cols = w.q35_qkvz_q8k ? N : w.nv() * HS;
+            b->q35_rec_q8k = dalloc<uint8_t>((size_t) MAXT * (cols / 256) * Q35_Q8K_BLOCK_BYTES);
         }
         b->q35_mmq_trunk = env_flag("FNX_Q35_TRUNK_MMQ");
         if (b->q35_mmq_trunk || env_flag("FNX_Q35_RECURRENT_MMQ")) {
@@ -950,7 +952,8 @@ static const void* ssm_out_xq(CardBuf& b, const CardW& w, int T) {
 
 #if FNX_35B
 void Engine::q35_gdn_input(int T, CardBuf& b, const LayerW& L) {
-    if (b.q35_mmq) q35_mmq_project(L.qkvz, b.mixed, N, nullptr, b.q35_mmq, b.qkvz, T, b.st);
+    if (b.q35_qkvz_q8k) q35_qkvz_q8k(L.qkvz, b.mixed, b.q35_rec_q8k, b.qkvz, T, b.st);
+    else if (b.q35_mmq) q35_mmq_project(L.qkvz, b.mixed, N, nullptr, b.q35_mmq, b.qkvz, T, b.st);
     else dense(L.qkvz, b.xq, b.qkvz, b, T);
 }
 
@@ -974,7 +977,7 @@ void Engine::q35_ple_project(int T, CardBuf& b, const CardW& w) {
 
 bool Engine::gdn_project_fused(int T, int nv, CardBuf& b, const LayerW& L) {
 #if FNX_35B
-    if (b.q35_mmq) return false;
+    if (b.q35_mmq || b.q35_qkvz_q8k) return false;
 #endif
     if (!L.qkvz.s.q || 2 * nv > 160 || L.qkvz.n_out < 4096 || L.qkvz.n_out >= 8192) return false;
     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);

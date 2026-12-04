@@ -779,7 +779,8 @@ void Engine::prefill_alloc() {
         p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
 #if FNX_35B
         if (w.q35_rec_q8k)
-            p->q35_rec_q8k = palloc<uint8_t>((size_t) pf_c_ * (w.nv() * HS / 256) * Q35_Q8K_BLOCK_BYTES);
+            p->q35_rec_q8k = palloc<uint8_t>((size_t) pf_c_ *
+                ((w.q35_qkvz_q8k ? N : w.nv() * HS) / 256) * Q35_Q8K_BLOCK_BYTES);
         if (b.q35_mmq_trunk || env_flag("FNX_Q35_PREFILL_MMQ")) {
             const int cols = std::max({N, w.ssm_pack_cols, TOPK * w.ff_pack_cols});
             p->q35_mmq = palloc<uint8_t>((size_t) pf_c_ * cols / 32 * Q35_MMQ_GROUP_BYTES);
@@ -1276,7 +1277,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
 #if FNX_35B
                     // Pinned Volta uses int8 MMQ for dense batches below
                     // 64 rows, while long chunks use the FP16 path.
-                    if (p.q35_mmq && C < 64) q35_mmq_project(L.qkvz, p.mixed, N, nullptr, p.q35_mmq, p.qkvz, C, s);
+                    if (w.q35_qkvz_q8k) q35_qkvz_q8k(L.qkvz, p.mixed, p.q35_rec_q8k, p.qkvz, C, s);
+                    else if (p.q35_mmq && C < 64) q35_mmq_project(L.qkvz, p.mixed, N, nullptr, p.q35_mmq, p.qkvz, C, s);
                     else pf_q35_xh(p, L.qkvz, C, p.qkvz, rs_qkvz, s);
 #else
                     pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
