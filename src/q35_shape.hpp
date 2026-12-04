@@ -60,6 +60,8 @@ struct Split {
 // Put the widest FF on the card with the fewest recurrent heads. Neither layout is a performance claim.
 inline constexpr Split balanced{{0, 6, 11, 16}, {0, 11, 22, 32}, {0, 160, 320, 512}};
 inline constexpr Split whole_keys{{0, 6, 11, 16}, {0, 12, 22, 32}, {0, 160, 320, 512}};
+// Diagnostic layout only: original output blocks cover two adjacent GGUF V heads.
+inline constexpr Split whole_k_blocks{{0, 6, 11, 16}, {0, 12, 24, 32}, {0, 160, 320, 512}};
 // Padded storage limits across both layouts. Compute and ownership use the live per-card sizes.
 inline constexpr int query_capacity = 6, key_capacity = 6, value_capacity = 12, ff_capacity = 192;
 inline constexpr int ff_k_padded_capacity = 512;
@@ -85,7 +87,16 @@ constexpr bool auditable(const Split& s) {
     }
     return true;
 }
-static_assert(auditable(balanced) && auditable(whole_keys));
+constexpr int split_recurrent_k_blocks(const Split& s) {
+    static_assert(rec_dim == 128);
+    int count = 0;
+    for (int v = 0; v < value_heads; v += 2) count += s.value_owner(v) != s.value_owner(v + 1);
+    return count;
+}
+
+static_assert(auditable(balanced) && auditable(whole_keys) && auditable(whole_k_blocks));
+static_assert(split_recurrent_k_blocks(balanced) == 3 && split_recurrent_k_blocks(whole_keys) == 2 &&
+              split_recurrent_k_blocks(whole_k_blocks) == 0);
 
 // Fused GGUF recurrent projection rows: Q | K | V | Z and beta | alpha.
 constexpr int q_row(int k) { return k * rec_dim; }

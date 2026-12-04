@@ -63,6 +63,17 @@ void q8k_dot_test() {
     }
 }
 
+void q8k_whole_layout_test() {
+    const int expected[3] = {12, 12, 8};
+    for (int c = 0; c < cards; ++c) {
+        const auto plan = card_plan(whole_k_blocks, c);
+        check(whole_k_blocks.values(c).size() == expected[c], "wrong whole-K head shape");
+        check(plan.recurrent_out.padded() == expected[c] * rec_dim, "whole K layout still pads recurrent columns");
+        for (int i = 0; i < plan.recurrent_out.padded(); ++i)
+            check(plan.recurrent_out.local_at[i] == i, "hole in complete recurrent K block");
+    }
+}
+
 void split_test(const Split& s) {
     int nq[3] = {6, 5, 5};
     int ff_sizes[3] = {160, 160, 192};
@@ -305,8 +316,10 @@ int main(int argc, char** argv) {
         quant_rows_test();
         q8k_boundary_test();
         q8k_dot_test();
+        q8k_whole_layout_test();
         pack_test(balanced);
         pack_test(whole_keys);
+        pack_test(whole_k_blocks);
         if (full) {
             const Gguf g(argv[2]);
             const auto selected = select(g);
