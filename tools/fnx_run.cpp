@@ -9,7 +9,8 @@
 // fnx_run MODEL.gguf spec REF.bin GEN.txt K [BAD%]  speculative windows of K perfect drafts from gen's output, BAD% of
 //                                             windows with one draft corrupted: the output must be gen's
 // fnx_run MODEL.gguf logits PROMPT.bin CONT.lgr T OUT.lgr  the prompt, then CONT.lgr's steps in windows of T: top-64s
-// fnx_run MODEL.gguf logits-list CASES.tsv     one load; each line: prompt, continuation, read mode, verify width, output
+// fnx_run MODEL.gguf logits-list CASES.tsv [PROMPT1.bin PROMPT2.bin]
+//   one load; each line: prompt, continuation, read mode, verify width, output; optional two-lane check
 // fnx_run MODEL.gguf exact|read|decode|batch|compare ...   the lab's standard checks (lab_check below)
 #include <cmath>
 #include <numeric>
@@ -1002,7 +1003,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     fnx::Engine e(m, (int) fnx::env_int("FNX_MAX_CTX", 4096),
                   (int) fnx::env_int("FNX_LANES", 1));
     if (mode == "logits-list") {
-        if (argc != 4) throw std::runtime_error("logits-list: expected a case file");
+        if (argc != 4 && argc != 6) throw std::runtime_error("logits-list: expected a case file and optional two prompts");
         std::ifstream in(argv[3]);
         if (!in) throw std::runtime_error("logits-list: cannot open case file");
         int n = 0;
@@ -1021,6 +1022,51 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             ++n;
         }
         if (!n || in.bad()) throw std::runtime_error("logits-list: no complete cases");
+        if (argc == 6) {
+            const std::vector<int> prompts[] = {ref_tokens(argv[4]), ref_tokens(argv[5])};
+            if (prompts[0].empty() || prompts[1].empty() || prompts[0] == prompts[1])
+                throw std::runtime_error("lane check: need two distinct, nonempty prompts");
+            const auto prepare = [&](int lane, int prompt) {
+                e.use_lane(lane);
+                e.reset();
+                const auto& p = prompts[prompt];
+                e.prefill(std::vector<int>(p.begin(), p.end() - 1));
+            };
+            std::vector<float> gold[2], batch[2];
+            int greedy[2];
+            for (int i = 0; i < 2; ++i) {
+                prepare(0, i);
+                greedy[i] = e.window({prompts[i].back()}).front();
+                gold[i] = e.last_logits(1);
+            }
+            const int lane1 = e.add_lane();
+            const int nv = m.vocab;
+            for (int order = 0; order < 2; ++order) {
+                prepare(0, 0);
+                prepare(lane1, 1);
+                const auto next = e.step({order ? lane1 : 0, order ? 0 : lane1},
+                                         {prompts[order].back(), prompts[1 - order].back()});
+                const auto scores = e.last_logits(2);
+                for (int i = 0; i < 2; ++i) {
+                    const int row = i ^ order, lane = i ? lane1 : 0;
+                    if (e.lane_history(lane) != prompts[i])
+                        throw std::runtime_error("lane check: a lane did not keep exactly its own inputs");
+                    const auto s = scores.begin() + (size_t) row * nv;
+                    float delta = 0.f;
+                    for (int k = 0; k < nv; ++k) {
+                        if (!std::isfinite(s[k]) || !std::isfinite(gold[i][k]))
+                            throw std::runtime_error("lane check: nonfinite logit");
+                        delta = std::max(delta, std::fabs(s[k] - gold[i][k]));
+                    }
+                    std::fprintf(stderr, "lane check: order %d, lane %d, top1 %d (alone %d), max |delta| %.6g\n",
+                                 order, lane, next[row], greedy[i], delta);
+                    if (next[row] != greedy[i]) throw std::runtime_error("lane check: batched greedy token differs");
+                    if (!order) batch[i].assign(s, s + nv);
+                    else if (!std::equal(s, s + nv, batch[i].begin()))
+                        throw std::runtime_error("lane check: swapping batch rows changed vocabulary logits");
+                }
+            }
+        }
         return 0;
     }
     if (mode == "logits") {
