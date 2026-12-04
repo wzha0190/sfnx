@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "kernels.hpp"
 #include "owned.hpp"
@@ -93,13 +94,22 @@ static __global__ void k_pfr_out(const __half2* __restrict__ ag, float2* __restr
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n2; e += gridDim.x * blockDim.x) x[e] = __half22float2(ag[e]);
 }
 
+static __global__ void k_pfr_add_f32(const float* in, const float* x, int n, float* out, unsigned* err) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float sum = in[i] + x[i];
+        if (!isfinite(sum)) atomicOr(err, 2u);
+        out[i] = sum;
+    }
+}
+
 // one direction's sum of x (C rows of N) over the cards, on stream s; this card is at position g of the direction's
 // ring (its next card: g + 1 there), by the steps of r.plan (pf_ring_plan.hpp, which describes the algorithm). Each
 // copy into the next card is followed by a flag there; the step after waits on this card's flag (stream memory
 // operations: no SM time, no host). Both files' ring shapes run it: Flash-Next's PfRing and the 27B's Pf, which holds
 // the same buffers and takes its sequence number and copy-engine stream from itself rather than from the caller.
-template <typename Ring>
+template <typename Elem = __half, typename Ring>
 inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned seq, unsigned* err, cudaStream_t s) {
+    static_assert(std::is_same_v<Elem, float> || std::is_same_v<Elem, __half>);
     if (r.plan.empty() || r.plan.front().part != g) throw std::runtime_error("prefill: the ring's plan is not card " + std::to_string(g) + "'s");
     const int set = (int) (seq & 1u);
     auto r0 = [&](int k) { return k * C / NCARD; };
@@ -111,22 +121,28 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
     auto wait = [&](int step) {
         cud(cuStreamWaitValue32(cs, (CUdeviceptr) (r.flags + set * PF_RING_STEPS + step), seq, CU_STREAM_WAIT_VALUE_GEQ), "ring wait");
     };
-    auto copy = [&](__half* dst, const __half* src, int nrows) {
-        ckc(cudaMemcpyPeerAsync(dst, r.next_dev, src, dev, (size_t) nrows * N * sizeof(__half), s), "ring copy");
+    auto copy = [&](Elem* dst, const Elem* src, int nrows) {
+        ckc(cudaMemcpyPeerAsync(dst, r.next_dev, src, dev, (size_t) nrows * N * sizeof(Elem), s), "ring copy");
     };
     // a part can be empty (a chunk of fewer rows than cards: a read cut at a checkpoint): its kernels are skipped, its
     // copies move nothing, its flags still step
-    auto add = [&](const __half* in, int part, __half* out) {
+    auto add = [&](const Elem* in, int part, Elem* out) {
         if (rows(part) == 0) return;
-        k_pfr_add<<<grid_for((size_t) rows(part) * N / 2), 256, 0, s>>>((const __half2*) in, (const float2*) (x + (size_t) r0(part) * N),
-                                                                       rows(part) * N / 2, (__half2*) out, err);
+        if constexpr (std::is_same_v<Elem, float>)
+            k_pfr_add_f32<<<grid_for((size_t) rows(part) * N), 256, 0, s>>>(in, x + (size_t) r0(part) * N, rows(part) * N, out, err);
+        else k_pfr_add<<<grid_for((size_t) rows(part) * N / 2), 256, 0, s>>>((const __half2*) in, (const float2*) (x + (size_t) r0(part) * N),
+                                                                        rows(part) * N / 2, (__half2*) out, err);
     };
     for (const PfRingOp& o : r.plan) {
         switch (o.k) {
             case PfRingOp::PACK:
-                if (rows(o.part) > 0)
-                    k_pfr_pack<<<grid_for((size_t) rows(o.part) * N / 2), 256, 0, s>>>((const float2*) (x + (size_t) r0(o.part) * N),
-                                                                                       rows(o.part) * N / 2, (__half2*) r.send, err);
+                if (rows(o.part) > 0) {
+                    if constexpr (std::is_same_v<Elem, float>)
+                        ckc(cudaMemcpyAsync(r.send, x + (size_t) r0(o.part) * N, (size_t) rows(o.part) * N * 4,
+                                            cudaMemcpyDeviceToDevice, s), "float ring pack");
+                    else k_pfr_pack<<<grid_for((size_t) rows(o.part) * N / 2), 256, 0, s>>>((const float2*) (x + (size_t) r0(o.part) * N),
+                                                                                        rows(o.part) * N / 2, (__half2*) r.send, err);
+                }
                 break;
             case PfRingOp::ADD: add(r.in[o.hop][set], o.part, o.fin ? r.ag[set] + (size_t) r0(o.part) * N : r.send); break;
             case PfRingOp::SEND: copy(r.nin[o.hop][set], r.send, rows(o.part)); break;
@@ -134,7 +150,9 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
             case PfRingOp::SIGNAL: signal(o.step); break;
             case PfRingOp::WAIT: wait(o.step); break;
             case PfRingOp::OUT:
-                k_pfr_out<<<grid_for((size_t) C * N / 2), 256, 0, s>>>((const __half2*) r.ag[set], (float2*) x, C * N / 2);
+                if constexpr (std::is_same_v<Elem, float>)
+                    ckc(cudaMemcpyAsync(x, r.ag[set], (size_t) C * N * 4, cudaMemcpyDeviceToDevice, s), "float ring out");
+                else k_pfr_out<<<grid_for((size_t) C * N / 2), 256, 0, s>>>((const __half2*) r.ag[set], (float2*) x, C * N / 2);
                 break;
             default: throw std::runtime_error("prefill: a ring step of unknown kind " + std::to_string((int) o.k));
         }

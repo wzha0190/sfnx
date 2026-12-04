@@ -307,8 +307,9 @@ __global__ void k_pf_swiglu(const float* __restrict__ gu, int ffs, int C, __half
 // a receive slot per reduce hop, flags [2 sets][PF_RING_STEPS] set by the previous card's stream; n*: the next card's;
 // plan: this card's steps (pf_ring_plan.hpp)
 struct Engine::PfRing {
-    __half *send, *in[NCARD - 1][2], *ag[2];
-    __half *nin[NCARD - 1][2], *nag[2];
+    using Value = std::conditional_t<FNX_35B, float, __half>;
+    Value *send, *in[NCARD - 1][2], *ag[2];
+    Value *nin[NCARD - 1][2], *nag[2];
     unsigned *flags, *nflags;
     int next_dev = 0;
     std::vector<PfRingOp> plan;
@@ -566,7 +567,7 @@ __global__ void k_pfr_addend(float* __restrict__ x, const float* __restrict__ pa
 void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* err, cudaStream_t s) {
     const unsigned seq = ++p.seq;
     if (m) k_pfr_addend<<<grid_for((size_t) C * N), 256, 0, s>>>(x, m->part, m->topw, m->logits, C);
-    pf_ring_run(p.ring_ce, p.dev, g, x, C, seq, err, s);
+    pf_ring_run<Engine::PfRing::Value>(p.ring_ce, p.dev, g, x, C, seq, err, s);
     ckc(cudaGetLastError(), "ring");
 }
 
@@ -766,10 +767,10 @@ void Engine::prefill_alloc() {
         {
             PfRing& r = p->ring_ce;
             const size_t share = (size_t) (pf_c_ + NCARD - 1) / NCARD * N;   // a card's share of the rows
-            r.send = palloc<__half>(share);
+            r.send = palloc<PfRing::Value>(share);
             for (int k = 0; k < 2; ++k) {
-                for (int h = 0; h < NCARD - 1; ++h) r.in[h][k] = palloc<__half>(share);   // a slot per reduce hop
-                r.ag[k] = palloc<__half>((size_t) pf_c_ * N);
+                for (int h = 0; h < NCARD - 1; ++h) r.in[h][k] = palloc<PfRing::Value>(share);   // a slot per reduce hop
+                r.ag[k] = palloc<PfRing::Value>((size_t) pf_c_ * N);
             }
             r.flags = palloc<unsigned>(2 * PF_RING_STEPS);
         }
