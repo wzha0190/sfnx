@@ -1293,6 +1293,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
 #else
                     pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
 #endif
+#if FNX_35B
+                    if (env_flag("FNX_Q35_AB_BF16")) q35_ab_bf16(L.ab, p.mixed, p.ab, 2 * nv, C, s);
+                    else
+#endif
                     pf_sgemm(p, L.ab, 2 * nv, N, p.mixed, C, p.ab, 2 * nv);
 #if FNX_35B
                     if (dump && l == 0) {

@@ -1366,6 +1366,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (env_flag("FNX_Q35_HC_BF16") &&
         (!env_flag("FNX_Q35_QKVZ_Q8K") || env_flag("FNX_Q35_PF_HC_VOLTA")))
         throw std::runtime_error("35b: BF16 HC needs the Q8_K QKVZ diagnostic and no Volta HC override");
+    if (env_flag("FNX_Q35_AB_BF16") && !env_flag("FNX_Q35_HC_BF16"))
+        throw std::runtime_error("35b: BF16 beta/alpha needs the BF16 HC diagnostic");
     if (env_flag("FNX_Q35_REC_Q8K") &&
         (&q35_split != &q35::whole_k_blocks || env_flag("FNX_Q35_RECURRENT_MMQ") ||
          env_flag("FNX_Q35_TRUNK_MMQ") || env_flag("FNX_Q35_PREFILL_MMQ")))

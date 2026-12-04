@@ -1095,6 +1095,27 @@ __device__ float q35_bf16_rne(float x) {
     return __uint_as_float((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
 }
 
+__global__ void k_q35_ab_bf16(const float* weights, const float* x, float* out, int output) {
+    const int lane = threadIdx.x % 32, o = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (o >= output) return;
+    const auto* w = weights + (size_t) o * N;
+    const auto* a = x + (size_t) blockIdx.y * N;
+    float p = 0.f;
+    for (int i = lane; i < N; i += 32)
+        p = __fmaf_rn(w[i], q35_bf16_rne(a[i]), p);
+    for (int off = 16; off; off /= 2)
+        p = __fadd_rn(p, __shfl_xor_sync(0xffffffff, p, off));
+    if (!lane) out[(size_t) blockIdx.y * output + o] = p;
+}
+
+void q35_ab_bf16(const float* weights, const float* x, float* out, int output, int rows, void* st) {
+    if (!weights || !x || !out || output < 2 || output > 2 * q35::value_capacity ||
+        output % 2 || rows < 1 || rows > 512)
+        throw std::runtime_error("35b: invalid BF16 beta/alpha dimensions");
+    k_q35_ab_bf16<<<dim3((output + 7) / 8, rows), 256, 0, (cudaStream_t) st>>>(weights, x, out, output);
+    ck_launch("35b BF16 beta/alpha");
+}
+
 __global__ void k_q35_hc_bf16_norm(float* residual, const float* branch, const float* inject,
                                    const float* gamma, float eps, float* xn) {
     const int row = blockIdx.x, stream = blockIdx.y, tid = threadIdx.x;

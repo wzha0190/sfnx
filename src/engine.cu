@@ -1135,6 +1135,10 @@ void Engine::enqueue(int T, bool dumps) {
                 if (!gdn_project_fused(T, nv, b, L)) {
                     ck(cudaEventRecord(b.fork, b.st), "fork");
                     ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
+#if FNX_35B
+                    if (env_flag("FNX_Q35_AB_BF16")) q35_ab_bf16(L.ab, b.mixed, b.ab, 2 * nv, T, b.st2);
+                    else
+#endif
                     gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st2);
                     ck(cudaEventRecord(b.join, b.st2), "join");
 #if FNX_35B
@@ -1228,6 +1232,10 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 rec_out = b.q35_rec_out;
 #endif
                 if (!batch_fused_projections() || !gdn_project_fused(T, nv, b, L)) {
+#if FNX_35B
+                    if (env_flag("FNX_Q35_AB_BF16")) q35_ab_bf16(L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
+                    else
+#endif
                     gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
 #if FNX_35B
                     q35_gdn_input(T, b, L);
@@ -1325,6 +1333,10 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 rec_out = b.q35_rec_out;
 #endif
                 if (!batch_fused_projections() || !gdn_project_fused(T, nv, b, L)) {
+#if FNX_35B
+                    if (env_flag("FNX_Q35_AB_BF16")) q35_ab_bf16(L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
+                    else
+#endif
                     gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
 #if FNX_35B
                     q35_gdn_input(T, b, L);
