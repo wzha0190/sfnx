@@ -82,7 +82,15 @@ def compare(a, b):
         if name not in b:
             continue
         u, v = a[name], b[name]
-        result[name] = {**score(u, v), "first": score(u[:1], v[:1]), "last": score(u[-1:], v[-1:])}
+        metrics = score(u, v)
+        u, v = u.astype(np.float64), v.astype(np.float64)
+        norms = np.linalg.norm(u, axis=1)
+        delta = np.linalg.norm(v - u, axis=1)
+        row_dist = np.divide(delta, norms, out=np.zeros_like(delta), where=norms > 0)
+        worst = int(np.argmax(row_dist))
+        result[name] = {**metrics, "first": score(u[:1], v[:1]), "last": score(u[-1:], v[-1:]),
+                        "worst_row": worst, "worst_row_relative_l2": float(row_dist[worst]),
+                        "max_abs_row": int(np.unravel_index(np.argmax(np.abs(v - u)), u.shape)[0])}
     return result
 
 
