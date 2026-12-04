@@ -139,6 +139,12 @@ int main(int argc, char** argv) try {
     if (const char* thr = std::getenv("FNX_LOGREF_THREADS")) cp.n_threads = cp.n_threads_batch = std::stoi(thr);
     cp.n_ctx = 4096;
     cp.n_batch = cp.n_ubatch = std::getenv("REF_UBATCH") ? std::atoi(std::getenv("REF_UBATCH")) : 512;
+    if (last) {
+        // The frozen fnx_logref runs 16 output steps and reserves 16
+        // positions beyond those. Match the requested context before
+        // backend padding as well as the output-row mask.
+        cp.n_ctx = (uint32_t) n + 16 + 16;
+    }
     cp.cb_eval = on_tensor;
     cp.cb_eval_user_data = &c;
     llama_context* ctx = llama_init_from_model(model, cp);
