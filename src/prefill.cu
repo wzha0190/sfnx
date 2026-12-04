@@ -331,6 +331,7 @@ struct Engine::Pf {
     void* xq;                         // mixed as q8_1 (with a twin), for the experts through the decode kernels
 #if FNX_35B
     void* ff_xq;                      // padded SwiGLU rows in original K-block coordinates
+    void* q35_mmq = nullptr;
 #endif
     uint16_t* h16;                    // the experts' swiglu rows as f16, for the tensor-core down product
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
@@ -738,6 +739,12 @@ void Engine::prefill_alloc() {
         p->inj_a = palloc<float>((size_t) pf_c_ * HC);
         p->inj_f = palloc<float>((size_t) pf_c_ * HC);
         p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
+#if FNX_35B
+        if (b.q35_mmq_trunk) {
+            const int cols = std::max({N, w.ssm_pack_cols, TOPK * w.ff_pack_cols});
+            p->q35_mmq = palloc<uint8_t>((size_t) pf_c_ * cols / 32 * Q35_MMQ_GROUP_BYTES);
+        }
+#endif
         if (p->moe_q8) {
             p->xq = palloc<uint8_t>((size_t) pf_c_ * q8_1_bytes(N));
 #if FNX_35B
@@ -1188,8 +1195,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     hc_write(p.R, p.bo_f, p.inj_f, C, s);
                     apply = false;
 #if FNX_35B
-                    pf_q35(p, w.ple_key, p.ple_emb, C, p.ple_key, s);
-                    pf_q35(p, w.ple_value, p.ple_emb, C, p.ple_val, s);
+                    if (p.q35_mmq && C < 64) {
+                        q35_mmq_project(w.ple_key, p.ple_emb, N, nullptr, p.q35_mmq, p.ple_key, C, s);
+                        q35_mmq_project(w.ple_value, p.ple_emb, N, nullptr, p.q35_mmq, p.ple_val, C, s);
+                    } else {
+                        pf_q35(p, w.ple_key, p.ple_emb, C, p.ple_key, s);
+                        pf_q35(p, w.ple_value, p.ple_emb, C, p.ple_val, s);
+                    }
 #else
                     pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s);
                     pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s);
@@ -1206,7 +1218,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
 #if FNX_35B
-                    pf_q35_xh(p, L.qkvz, C, p.qkvz, rs_qkvz, s);
+                    // Pinned Volta uses int8 MMQ for dense batches below
+                    // 64 rows, while long chunks use the FP16 path.
+                    if (p.q35_mmq && C < 64) q35_mmq_project(L.qkvz, p.mixed, N, nullptr, p.q35_mmq, p.qkvz, C, s);
+                    else pf_q35_xh(p, L.qkvz, C, p.qkvz, rs_qkvz, s);
 #else
                     pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
 #endif
@@ -1214,10 +1229,14 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
                                p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
 #if FNX_35B
-                    k_q35_packed_f16<<<grid_for((size_t) C * w.ssm_pack_cols), 256, 0, s>>>(
-                            p.y32, nv * HS, w.ssm_pack32, w.ssm_pack_cols, C, p.xh);
-                    ckc(cudaGetLastError(), "35b recurrent prefill activation packing");
-                    pf_q35_xh(p, L.ssm_out, C, p.bo_a, N, s);
+                    if (p.q35_mmq && C < 64) {
+                        q35_mmq_project(L.ssm_out, p.y32, nv * HS, w.ssm_pack32, p.q35_mmq, p.bo_a, C, s);
+                    } else {
+                        k_q35_packed_f16<<<grid_for((size_t) C * w.ssm_pack_cols), 256, 0, s>>>(
+                                p.y32, nv * HS, w.ssm_pack32, w.ssm_pack_cols, C, p.xh);
+                        ckc(cudaGetLastError(), "35b recurrent prefill activation packing");
+                        pf_q35_xh(p, L.ssm_out, C, p.bo_a, N, s);
+                    }
 #else
                     pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s);
 #endif
@@ -1303,6 +1322,15 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
                 pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
+#if FNX_35B
+                if (p.q35_mmq) {
+                    q35_mmq_ffn(gu_e, down_e, L.gu_e_stride, L.down_e_stride, p.topi, p.mixed,
+                                p.q35_mmq, p.gu, p.part, w.ff_pack_at, C, s);
+                    q35_mmq_ffn(L.sh_gu, L.sh_down, 0, 0, nullptr, p.mixed, p.q35_mmq, p.shg,
+                                p.part + (size_t) P * N, w.ff_pack_at, C, s);
+                    return;
+                }
+#endif
                 ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
                 k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
                 if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);

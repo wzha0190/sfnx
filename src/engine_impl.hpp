@@ -38,6 +38,7 @@ struct CardBuf {
     void* ssm_xq = nullptr;         // separately packed for the original GGUF down blocks
     void* q35_mmq = nullptr;
     float* q35_rec_out = nullptr;
+    bool q35_mmq_trunk = false;
     void* ff_xq = nullptr;          // padded activation, reused by the shared expert after the routed ones
 #endif
     int16_t* q4k_sums = nullptr;   // exact integer sums of HC's FFN activation blocks

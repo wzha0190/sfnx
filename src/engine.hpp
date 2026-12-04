@@ -343,6 +343,7 @@ private:
 #if FNX_35B
     void q35_gdn_input(int T, CardBuf& b, const LayerW& L);
     void q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L);
+    void q35_ple_project(int T, CardBuf& b, const CardW& w);
 #endif
     void attn_project(int T, CardBuf& b, const LayerW& L, bool fuse);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,

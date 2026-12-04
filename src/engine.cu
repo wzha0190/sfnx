@@ -177,8 +177,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->xq = dalloc<uint8_t>((size_t) P * q8_1_bytes(N));
 #if FNX_35B
         b->ssm_xq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(w.ssm_pack_cols));
-        if (env_flag("FNX_Q35_RECURRENT_MMQ")) {
-            b->q35_mmq = dalloc<uint8_t>((size_t) MAXT * std::max(N, w.ssm_pack_cols) / 32 * Q35_MMQ_GROUP_BYTES);
+        b->q35_mmq_trunk = env_flag("FNX_Q35_TRUNK_MMQ");
+        if (b->q35_mmq_trunk || env_flag("FNX_Q35_RECURRENT_MMQ")) {
+            const int cols = std::max({N, w.ssm_pack_cols, b->q35_mmq_trunk ? TOPK * w.ff_pack_cols : 0});
+            b->q35_mmq = dalloc<uint8_t>((size_t) MAXT * cols / 32 * Q35_MMQ_GROUP_BYTES);
             b->q35_rec_out = dalloc<float>((size_t) MAXT * w.nv() * HS);
         }
         b->ff_xq = dalloc<uint8_t>((size_t) P * q8_1_bytes(w.ff_pack_cols));
@@ -952,6 +954,17 @@ void Engine::q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L) 
     if (b.q35_mmq) q35_mmq_project(L.ssm_out, b.q35_rec_out, w.nv() * HS, w.ssm_pack32, b.q35_mmq, b.bo_a, T, b.st);
     else dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
 }
+
+void Engine::q35_ple_project(int T, CardBuf& b, const CardW& w) {
+    if (b.q35_mmq_trunk) {
+        q35_mmq_project(w.ple_key, b.ple_emb, N, nullptr, b.q35_mmq, b.ple_key, T, b.st);
+        q35_mmq_project(w.ple_value, b.ple_emb, N, nullptr, b.q35_mmq, b.ple_val, T, b.st);
+    } else {
+        quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
+        dense(w.ple_key, b.xq, b.ple_key, b, T);
+        dense(w.ple_value, b.xq, b.ple_val, b, T);
+    }
+}
 #endif
 
 bool Engine::gdn_project_fused(int T, int nv, CardBuf& b, const LayerW& L) {
@@ -1003,12 +1016,19 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
 #if FNX_35B
     if (L.down_e.ep) throw std::runtime_error("35b: expert decode needs direct VRAM residency");
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st);
-    moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr, q4k_sums);
-    q35_ff_q8_1(b.gu, b.ff_xq, ffs, w.ff_pack_cols, w.ff_pack_at, P, b.st);
-    mmvq(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.ff_xq, b.part, N, b.st);
-    dense(L.sh_gu, b.xq, b.sh_gu, b, T);
-    q35_ff_q8_1(b.sh_gu, b.ff_xq, ffs, w.ff_pack_cols, w.ff_pack_at, T, b.st);
-    dense(L.sh_down, b.ff_xq, b.part + (size_t) P * N, b, T);
+    if (b.q35_mmq_trunk) {
+        q35_mmq_ffn(L.gu_e, L.down_e, L.gu_e_stride, L.down_e_stride, b.topi, b.mixed,
+                    b.q35_mmq, b.gu, b.part, w.ff_pack_at, T, b.st);
+        q35_mmq_ffn(L.sh_gu, L.sh_down, 0, 0, nullptr, b.mixed, b.q35_mmq, b.sh_gu,
+                    b.part + (size_t) P * N, w.ff_pack_at, T, b.st);
+    } else {
+        moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr, q4k_sums);
+        q35_ff_q8_1(b.gu, b.ff_xq, ffs, w.ff_pack_cols, w.ff_pack_at, P, b.st);
+        mmvq(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.ff_xq, b.part, N, b.st);
+        dense(L.sh_gu, b.xq, b.sh_gu, b, T);
+        q35_ff_q8_1(b.sh_gu, b.ff_xq, ffs, w.ff_pack_cols, w.ff_pack_at, T, b.st);
+        dense(L.sh_down, b.ff_xq, b.part + (size_t) P * N, b, T);
+    }
 #else
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
@@ -1085,9 +1105,13 @@ void Engine::enqueue(int T, bool dumps) {
                 }
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
+#if FNX_35B
+                q35_ple_project(T, b, w);
+#else
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
+#endif
                 ple_post(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
                          b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D);
             }
@@ -1175,9 +1199,13 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
+#if FNX_35B
+                q35_ple_project(T, b, w);
+#else
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
+#endif
                 for (int r = 0; r < T; ++r)   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
                     ple_post(b.R + (size_t) r * D, b.ple_key + (size_t) r * D, b.ple_val + (size_t) r * N, w.ple_norm_key, w.ple_norm_query,
                              w.ple_norm_conv, w.ple_conv, b.lanes[(size_t) lanes[r]].ple_hist, b.ple_hsnap, 1, eps, b.st,
@@ -1266,9 +1294,13 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
+#if FNX_35B
+                q35_ple_project(T, b, w);
+#else
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
+#endif
                 for (int i = 0; i < nl; ++i) {   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
                     const size_t r = (size_t) sg.r0[(size_t) i];
                     ple_post(b.R + r * D, b.ple_key + r * D, b.ple_val + r * N, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv,

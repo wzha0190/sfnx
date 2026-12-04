@@ -966,11 +966,19 @@ struct Q35MmqGroup {
 };
 static_assert(sizeof(Q35MmqGroup) == Q35_MMQ_GROUP_BYTES);
 
-__global__ void k_q35_mmq_pack(const float* x, int live, const int* from, int blocks, Q35MmqGroup* packed) {
+template <bool FF = false>
+__global__ void k_q35_mmq_pack(const float* x, int live, const int* from, int blocks, Q35MmqGroup* packed, int offset = 0) {
     const int b = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32, row = blockIdx.y;
     if (b >= blocks) return;
-    const int src = from ? from[b] : b;
-    const float v = src < 0 ? 0.f : x[(size_t) row * live + src * 32 + lane];
+    float v;
+    if constexpr (FF) {
+        const int c = b * 32 + lane - offset;
+        const float* gu = x + (size_t) row * 2 * live;
+        v = c < 0 || c >= live ? 0.f : silu_(gu[c]) * gu[live + c];
+    } else {
+        const int src = from ? from[b] : b;
+        v = src < 0 ? 0.f : x[(size_t) row * live + src * 32 + lane];
+    }
     const float peak = wmax(fabsf(v));
     const float inv = peak == 0.f ? 0.f : __fdiv_rn(127.f, peak);
     const float d = peak == 0.f ? 0.f : __fdiv_rn(1.f, inv);
@@ -984,15 +992,15 @@ __global__ void k_q35_mmq_pack(const float* x, int live, const int* from, int bl
     }
 }
 
-template <bool Q4>
-__global__ void k_q35_mmq_project(const uint8_t* weights, size_t row_bytes, int outputs, int blocks,
-                                  const Q35MmqGroup* packed, float* out) {
-    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32, t = blockIdx.y;
+template <bool Q4, int G, bool DOWN>
+__global__ void k_q35_mmq_project(const uint8_t* weights, size_t matrix_bytes, size_t row_bytes, int outputs, int blocks,
+                                  const Q35MmqGroup* packed, const int* experts, float* out) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / G, lane = threadIdx.x % G, t = blockIdx.y;
     if (row >= outputs) return;
-    const uint8_t* w = weights + (size_t) row * row_bytes;
-    const auto* x = packed + (size_t) t * blocks;
+    const uint8_t* w = weights + (experts ? (size_t) experts[t] * matrix_bytes : 0) + (size_t) row * row_bytes;
+    const auto* x = packed + (size_t) (experts && !DOWN ? t / TOPK : t) * blocks;
     float sum = 0.f;
-    for (int b = lane; b < blocks; b += 32) {
+    for (int b = lane; b < blocks; b += G) {
         const uint8_t* p = w + (b / 8) * (Q4 ? 144 : 210);
         const int g = b % 8;
         const auto& a = x[b];
@@ -1030,23 +1038,56 @@ __global__ void k_q35_mmq_project(const uint8_t* weights, size_t row_bytes, int 
             sum += d * a.d * total;
         }
     }
-    sum = wsum(sum);
+    // Different output groups can exit independently; all G lanes of a
+    // live output still participate, including lanes without input groups.
+    const unsigned active = (0xffffffffu >> (32 - G)) << ((threadIdx.x % 32) / G * G);
+#pragma unroll
+    for (int i = G / 2; i; i >>= 1) sum += __shfl_xor_sync(active, sum, i, G);
     if (lane == 0) out[(size_t) t * outputs + row] = sum;
 }
 
-void q35_mmq_project(const DW& w, const float* x, int live, const int* from, void* packed, float* out, int rows, void* st) {
+static void q35_mmq_layout(const DW& w) {
     const bool q4 = w.type == T_Q4_K;
-    if ((!q4 && w.type != T_Q6_K) || w.n_in <= 0 || w.n_in % 256 || live <= 0 || live % 32 ||
-        (!from && live != w.n_in) || w.row_bytes != size_t(w.n_in / 256) * (q4 ? 144 : 210))
-        throw std::runtime_error("35b: MMQ recurrent projection has an unexpected native block layout");
+    if ((!q4 && w.type != T_Q6_K) || !w.p || w.ep || w.n_out <= 0 || w.n_in <= 0 || w.n_in % 256 ||
+        w.row_bytes != size_t(w.n_in / 256) * (q4 ? 144 : 210))
+        throw std::runtime_error("35b: MMQ projection has an unexpected native block layout");
+}
+
+template <bool DOWN, int G>
+static void q35_mmq_launch(const DW& w, size_t stride, const Q35MmqGroup* packed, const int* experts, float* out, int rows, cudaStream_t s) {
+    const dim3 grid((w.n_out + 256 / G - 1) / (256 / G), rows);
+    const auto* p = (const uint8_t*) w.p;
+    if (w.type == T_Q4_K)
+        k_q35_mmq_project<true, G, DOWN><<<grid, 256, 0, s>>>(p, stride, w.row_bytes, w.n_out, w.n_in / 32, packed, experts, out);
+    else
+        k_q35_mmq_project<false, G, DOWN><<<grid, 256, 0, s>>>(p, stride, w.row_bytes, w.n_out, w.n_in / 32, packed, experts, out);
+    ck_launch("35b MMQ projection");
+}
+
+void q35_mmq_project(const DW& w, const float* x, int live, const int* from, void* packed, float* out, int rows, void* st) {
+    q35_mmq_layout(w);
+    if (live <= 0 || live % 32 || (!from && live != w.n_in))
+        throw std::runtime_error("35b: MMQ projection activation shape");
     auto* y = static_cast<Q35MmqGroup*>(packed);
     const auto s = (cudaStream_t) st;
     const int blocks = w.n_in / 32;
-    k_q35_mmq_pack<<<dim3((blocks + 7) / 8, rows), 256, 0, s>>>(x, live, from, blocks, y);
-    const dim3 grid((w.n_out + 7) / 8, rows);
-    if (q4) k_q35_mmq_project<true><<<grid, 256, 0, s>>>((const uint8_t*) w.p, w.row_bytes, w.n_out, blocks, y, out);
-    else k_q35_mmq_project<false><<<grid, 256, 0, s>>>((const uint8_t*) w.p, w.row_bytes, w.n_out, blocks, y, out);
-    ck_launch("35b MMQ recurrent projection");
+    k_q35_mmq_pack<><<<dim3((blocks + 7) / 8, rows), 256, 0, s>>>(x, live, from, blocks, y, 0);
+    q35_mmq_launch<false, 32>(w, 0, y, nullptr, out, rows, s);
+}
+
+void q35_mmq_ffn(const DW& gu, const DW& down, size_t gu_stride, size_t down_stride, const int* experts,
+                  const float* x, void* packed, float* gu_out, float* part, int at, int rows, void* st) {
+    q35_mmq_layout(gu), q35_mmq_layout(down);
+    const int live = gu.n_out / 2, blocks = down.n_in / 32, out_rows = experts ? rows * TOPK : rows;
+    if (gu.n_in != N || down.n_out != N || live < 32 || live % 32 || at < 0 || at % 32 || live > down.n_in - at ||
+        (experts && (gu_stride < gu.row_bytes * gu.n_out || down_stride < down.row_bytes * down.n_out)))
+        throw std::runtime_error("35b: MMQ expert projection shape");
+    auto* y = static_cast<Q35MmqGroup*>(packed);
+    const auto s = (cudaStream_t) st;
+    k_q35_mmq_pack<><<<dim3(N / 256, rows), 256, 0, s>>>(x, N, nullptr, N / 32, y, 0);
+    q35_mmq_launch<false, 32>(gu, gu_stride, y, experts, gu_out, out_rows, s);
+    k_q35_mmq_pack<true><<<dim3((blocks + 7) / 8, out_rows), 256, 0, s>>>(gu_out, live, nullptr, blocks, y, at);
+    q35_mmq_launch<true, 16>(down, down_stride, y, experts, part, out_rows, s);
 }
 
 __global__ void k_q35_pack_q8_1(const block_q8_1* src, block_q8_1* dst, const int* from, int live, int padded) {

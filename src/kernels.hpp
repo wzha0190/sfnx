@@ -37,6 +37,8 @@ void quantize_q8_1(const float* x, void* q, int n, int rows, void* st);
 #if FNX_35B
 constexpr int Q35_MMQ_GROUP_BYTES = 40;
 void q35_mmq_project(const DW&, const float* x, int live, const int* from, void* packed, float* out, int rows, void* st);
+void q35_mmq_ffn(const DW& gu, const DW& down, size_t gu_stride, size_t down_stride, const int* experts,
+                  const float* x, void* packed, float* gu_out, float* part, int at, int rows, void* st);
 void q35_pack_q8_1(const void* src, void* dst, const int* from, int live, int padded, int rows, void* st);
 void q35_ff_q8_1(const float* gu, void* hq, int live, int padded, int at, int rows, void* st);
 void q35_ff_half(const float* gu, uint16_t* h, int live, int padded, int at, int rows, void* st);
