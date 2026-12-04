@@ -71,25 +71,30 @@ def file_ids(directory):
     return {p.name: digest(p) for name in CASES for p in files(directory, name, ("cpu", "cuda"))}
 
 
-def calibrate(directory):
-    if any(p.exists() for name, tags in CASES.items() for p in files(directory, name, tags)):
-        raise ValueError("calibration must be frozen before any candidate output exists")
+def calibration(directory):
     result = {"policy": POLICY, "vocab": VOCAB, "steps": STEPS, "sha256": file_ids(directory), "prompts": {}}
     for name in CASES:
-        calibration = []
+        entries = []
         for cpu, cuda in aligned(files(directory, name, ("cpu", "cuda"))):
             if cpu[0] != cpu[1]:
                 raise ValueError(f"{name}: CPU continuation is not the pinned greedy teacher")
             limits = measure(cpu, cuda)
-            calibration.append({"top": sorted({cpu[1], cuda[1]}), "limit": limits})
-        result["prompts"][name] = calibration
+            entries.append({"top": sorted({cpu[1], cuda[1]}), "limit": limits})
+        result["prompts"][name] = entries
+    return result
+
+
+def calibrate(directory):
+    if any(p.exists() for name, tags in CASES.items() for p in files(directory, name, tags)):
+        raise ValueError("calibration must be frozen before any candidate output exists")
+    result = calibration(directory)
     with (directory / REFERENCE).open("x") as out:
         json.dump(result, out, indent=2, allow_nan=False)
         out.write("\n")
     print(f"froze {len(CASES) * STEPS} CPU/Volta control rows: {(directory / REFERENCE).name}")
 
 
-def read_frozen(directory):
+def read_frozen(directory, recheck=False):
     with (directory / REFERENCE).open() as source:
         ref = json.load(source)
     if ((ref["policy"], ref["vocab"], ref["steps"]) != (POLICY, VOCAB, STEPS) or
@@ -102,6 +107,8 @@ def read_frozen(directory):
             for x in limits
         ):
             raise ValueError("invalid frozen reference rows")
+    if recheck and ref != calibration(directory):
+        raise ValueError("frozen tolerance does not match the reference-only calculation")
     return ref["prompts"]
 
 
@@ -138,6 +145,9 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     try:
-        {"calibrate": calibrate, "check-reference": read_frozen, "accept": accept}[args.phase](args.directory)
+        if args.phase == "check-reference":
+            read_frozen(args.directory, recheck=True)
+        else:
+            {"calibrate": calibrate, "accept": accept}[args.phase](args.directory)
     except (ValueError, OSError, KeyError, TypeError) as exc:
         parser.exit(1, f"35B comparison failed: {exc}\n")
