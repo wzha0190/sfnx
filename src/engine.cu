@@ -175,6 +175,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             hc_preset_barrier(b->hcs, (unsigned) n);
         }
         b->xq = dalloc<uint8_t>((size_t) P * q8_1_bytes(N));
+#if FNX_35B
+        b->ssm_xq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(w.ssm_pack_cols));
+#endif
         b->qkvz = dalloc<float>((size_t) MAXT * (w.conv_ch() + w.nv() * HS));
         b->ab = dalloc<float>((size_t) MAXT * 2 * w.nv());
         b->gdn_scratch = dalloc<float>(gdn_scratch_floats(w.nv()));
@@ -923,6 +926,17 @@ static bool batch_fused_projections() {
     return fused;
 }
 
+static const void* ssm_out_xq(CardBuf& b, const CardW& w, int T) {
+#if FNX_35B
+    q35_pack_q8_1(b.xq, b.ssm_xq, w.ssm_pack32, w.nv() * HS, w.ssm_pack_cols, T, b.st);
+    return b.ssm_xq;
+#else
+    (void) w;
+    (void) T;
+    return b.xq;
+#endif
+}
+
 bool Engine::gdn_project_fused(int T, int nv, CardBuf& b, const LayerW& L) {
     if (!L.qkvz.s.q || 2 * nv > 160 || L.qkvz.n_out < 4096 || L.qkvz.n_out >= 8192) return false;
     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
@@ -1061,7 +1075,7 @@ void Engine::enqueue(int T, bool dumps) {
                 }
                 gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
                          b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, nullptr, bench_first_snapshot_, compact_snapshots_);
-                dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
             } else {
                 attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
             }
@@ -1126,7 +1140,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 float** rec = b.lane_gdn[(size_t) T];
                 const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
                 gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st);
-                dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
             } else {
                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
@@ -1211,7 +1225,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     gdn_core_segs(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, g.n,
                                   g.count, eps, b.st);
                 }
-                dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
             } else {
                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);

@@ -34,6 +34,9 @@ struct BigJob {
 constexpr size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
 
 void quantize_q8_1(const float* x, void* q, int n, int rows, void* st);
+#if FNX_35B
+void q35_pack_q8_1(const void* src, void* dst, const int* from, int live, int padded, int rows, void* st);
+#endif
 // registers the split twin of a q8_1 activation buffer [q8, q8 + bytes): row r of n columns has its values at
 // tq + r n and its scales at td + r n / 32. Writers into the buffer fill the twin too; the dense kernel reads it
 void q8_twin(const void* q8, size_t bytes, int8_t* tq, float* td);

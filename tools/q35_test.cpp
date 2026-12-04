@@ -211,6 +211,7 @@ void pack_test(const Split& split) {
         for (int c = 0; c < cards; ++c) {
             const CardPlan plan = card_plan(split, c);
             const PackedColumns& p = plan.recurrent_out;
+            const auto packed_activations = activation_blocks32(p);
             const int nk = split.key(c).size(), nv = split.values(c).size();
             const int conv_ch = (2 * nk + nv) * rec_dim;
             check((int) plan.recurrent.qkvz.size() == conv_ch + nv * rec_dim &&
@@ -224,11 +225,14 @@ void pack_test(const Split& split) {
                       plan.recurrent.qkvz[conv_ch + j * rec_dim] == z_row(h), "fused V/Z gather");
                 for (int k = 0; k < rec_dim; ++k) {
                     const int at = p.local_at[j * rec_dim + k];
+                    check(packed_activations.at(at / 32) == (j * rec_dim + k) / 32, "GDN activation block mapping");
                     const int col = 256 * p.source_blocks.at(at / 256) + at % 256;
                     check(col == h * rec_dim + k, "down projection gathered the wrong V channel");
                     ++ownership.at(col);
                 }
             }
+            check(std::count(packed_activations.begin(), packed_activations.end(), -1) == (p.padded() - nv * rec_dim) / 32,
+                  "GDN activation pad lanes");
             std::vector<uint8_t> dest(p.source_blocks.size() * ti.bytes);
             pack_row(t, p, 1, dest.data());
             for (size_t b = 0; b < p.source_blocks.size(); ++b) {

@@ -958,6 +958,23 @@ void quantize_q8_1(const float* x, void* q, int n, int rows, void* st) {
     ck_launch("quantize_q8_1");
 }
 
+#if FNX_35B
+__global__ void k_q35_pack_q8_1(const block_q8_1* src, block_q8_1* dst, const int* from, int live, int padded) {
+    const int at = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (at >= padded) return;
+    const int i = from[at];
+    if (i >= 0) dst[row * padded + at] = src[row * live + i];
+    else dst[row * padded + at] = block_q8_1{};
+}
+void q35_pack_q8_1(const void* src, void* dst, const int* from, int live, int padded, int rows, void* st) {
+    if (!from || src == dst || live <= 0 || live % 32 || padded < live || padded % 256 || rows <= 0)
+        throw std::runtime_error("35b: invalid recurrent activation packing");
+    k_q35_pack_q8_1<<<dim3((padded / 32 + 63) / 64, rows), 64, 0, (cudaStream_t) st>>>(
+            (const block_q8_1*) src, (block_q8_1*) dst, from, live / 32, padded / 32);
+    ck_launch("q35_pack_q8_1");
+}
+#endif
+
 #endif
 #if FNX_KPART == 1
 namespace {

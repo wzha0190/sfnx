@@ -451,6 +451,33 @@ struct Up {
         w.p = put<uint8_t>(h.data(), h.size());
         return w;
     }
+#if FNX_35B
+    DW q35_cols(const Tensor& t, const q35::PackedColumns& plan) {
+        DW w;
+        w.type = t.type;
+        w.n_in = plan.padded();
+        w.n_out = (int) t.nrows();
+        w.row_bytes = plan.source_blocks.size() * type_info(t.type).bytes;
+        std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
+        for (int r = 0; r < w.n_out; ++r) q35::pack_row(t, plan, r, h.data() + (size_t) r * w.row_bytes);
+        w.p = put<uint8_t>(h.data(), h.size());
+        return w;
+    }
+    float* q35_bf16_rows(const Tensor& t, const std::vector<int>& rows, int cols) {
+        if (t.type != T_BF16 || t.ne[0] != cols) throw std::runtime_error(t.name + ": expected BF16 rows");
+        std::vector<float> h(rows.size() * cols);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto* p = row_of(t, rows[i], t.row_bytes());
+            for (int j = 0; j < cols; ++j) {
+                uint16_t x;
+                std::memcpy(&x, p + j * 2, 2);
+                const uint32_t bits = (uint32_t) x << 16;
+                std::memcpy(&h[i * cols + j], &bits, 4);
+            }
+        }
+        return put<float>(h.data(), h.size() * sizeof(float));
+    }
+#endif
     // rows r1 of t1 then rows r2 of t2 (same type and row width), one matrix
     DW rows2(const Tensor& t1, const std::vector<int>& r1, const Tensor& t2, const std::vector<int>& r2) {
         if (t1.type != t2.type || t1.ne[0] != t2.ne[0]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
@@ -709,6 +736,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c, store};
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
+#if FNX_35B
+    const auto q35_plan = q35::card_plan(q35::balanced, c.dev);
+#endif
     // recurrent channel lists: q, k for this card's key heads; v for its value heads (s * NKH + k)
     std::vector<int> qch, kch, vch, vblocks;
     const std::vector<int>& vheads = c.vheads;
@@ -727,6 +757,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         }
         for (int kl = 0; kl < c.nk; ++kl)
             if (!seen[kl]) throw std::runtime_error("fnx: a key head with no value head on its card");
+#if FNX_35B
+        if (vmap != q35_plan.recurrent.vmap) throw std::runtime_error("35b: recurrent writers disagree with the card plan");
+#endif
         c.vmap = up.put<int>(vmap.data(), vmap.size() * 4);
     }
     std::vector<int> conv_rows = qch;
@@ -751,6 +784,13 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     std::vector<int> qrows_all, kvrows_all;
     for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
     for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
+#if FNX_35B
+    const auto ssm_pack = q35::activation_blocks32(q35_plan.recurrent_out);
+    if (q35_plan.recurrent.conv != conv_rows)
+        throw std::runtime_error("35b: recurrent loader and card plan disagree");
+    c.ssm_pack32 = up.put<int>(ssm_pack.data(), ssm_pack.size() * sizeof(int));
+    c.ssm_pack_cols = q35_plan.recurrent_out.padded();
+#endif
     c.L.resize(NL);
     std::vector<const char*> hgu(host_experts ? (size_t) NL * NEXP : 0), hdn(hgu.size());   // the experts' host copies
     for (int l = 0; l < NL; ++l) {
@@ -772,9 +812,15 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                                      " gate rows and 1 shared row k_router_route reads");
         w.router = up.f32_cat(gi, gs, N);
         if (!is_attn(l)) {
+#if FNX_35B
+            w.qkvz = up.rows(L(l, "attn_qkv_gate.weight"), q35_plan.recurrent.qkvz);
+            w.ab = up.q35_bf16_rows(L(l, "ssm_beta_alpha.weight"), q35_plan.recurrent.alpha_beta, N);
+            w.ssm_out = up.q35_cols(L(l, "ssm_out.weight"), q35_plan.recurrent_out);
+#else
             w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
             w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
             w.ssm_out = up.dense(up.cols(L(l, "ssm_out.weight"), vblocks));
+#endif
             w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
             std::vector<float> a, dt;
             const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
@@ -788,7 +834,12 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.wq = up.dense(up.rows(L(l, "attn_q.weight"), qrows_all));
             w.wk = up.dense(up.rows(L(l, "attn_k.weight"), kvrows_all));
             w.wv = up.dense(up.rows(L(l, "attn_v.weight"), kvrows_all));
+#if FNX_35B
+            w.wo = up.q35_cols(L(l, "attn_output.weight"), q35::packed_columns(
+                    NQH * HD, HD, range(c.q0 * HD, (c.q0 + c.nq) * HD)));
+#else
             w.wo = up.dense(up.cols(L(l, "attn_output.weight"), woblocks));
+#endif
             w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
             w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
             const Tensor& iq = L(l, "indexer.q_proj.weight");

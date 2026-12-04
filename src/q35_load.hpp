@@ -72,6 +72,22 @@ inline PackedColumns expert_down(const Split& split, int card, int block_width) 
     return packed_columns(ff, block_width, cols);
 }
 
+// The existing GDN emits consecutive Q8_1 blocks. This maps each padded Q8_1 block
+// to one live block or blank (-1), with no new activation rounding.
+inline std::vector<int> activation_blocks32(const PackedColumns& p) {
+    if (p.padded() % 32 || p.local_at.size() % 32) throw std::runtime_error("35b: unaligned activation extent");
+    std::vector<int> from(p.padded() / 32, -1);
+    for (size_t i = 0; i < p.local_at.size(); i += 32) {
+        const int at = p.local_at[i];
+        if (at < 0 || at >= p.padded() || at % 32 || from[at / 32] >= 0)
+            throw std::runtime_error("35b: unaligned activation mapping");
+        for (int j = 0; j < 32; ++j)
+            if (p.local_at[i + j] != at + j) throw std::runtime_error("35b: activation block is split");
+        from[at / 32] = (int) i / 32;
+    }
+    return from;
+}
+
 // View a tensor as flat GGUF rows (including the expert axis); output contains exactly its selected blocks.
 inline void pack_row(const Tensor& t, const PackedColumns& p, int64_t row, uint8_t* dst) {
     const TypeInfo ti = type_info(t.type);

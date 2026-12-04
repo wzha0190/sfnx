@@ -34,6 +34,9 @@ struct CardBuf {
     cudaEvent_t fork, join;
     float *R, *mixed, *bo_a, *bo_f, *inj_a, *inj_f, *hcs;
     void* xq;   // q8_1 rows
+#if FNX_35B
+    void* ssm_xq = nullptr;         // separately packed for the original GGUF down blocks
+#endif
     int16_t* q4k_sums = nullptr;   // exact integer sums of HC's FFN activation blocks
     float *qkvz, *ab;
     float* gdn_scratch;

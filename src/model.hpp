@@ -171,6 +171,10 @@ struct CardW {
     int k0 = 0, nk = 0;                // key heads [k0, k0 + nk) (their q and k)
     std::vector<int> vheads;           // value heads (global s * NKH + k, k in the key heads), in order
     int* vmap = nullptr;               // device, per local value head: local key head | (writes its q/k history) << 8
+#if FNX_35B
+    int* ssm_pack32 = nullptr;         // padded down-projection activation block -> live local block, -1 for zero
+    int ssm_pack_cols = 0;             // padded down-projection input, not the live GDN result width
+#endif
     int nv() const { return (int) vheads.size(); }
     int conv_ch() const { return (2 * nk + nv()) * HS; }
     // attention split
