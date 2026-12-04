@@ -10,8 +10,8 @@ from gguf.quants import Q4_K
 
 from q35_control_layers import read_ref
 from q35_gdn_precision import cast, gdn_first_layer
-from q35_layer_cmp import score
-from q35_margin_trace import cutoff, hc, scatter
+from q35_layer_cmp import grouped, score
+from q35_margin_trace import cutoff, hc, ple, scatter
 from refio import tokens
 
 
@@ -46,6 +46,7 @@ def main():
     p.add_argument("model")
     p.add_argument("prompt")
     p.add_argument("evidence", type=Path)
+    p.add_argument("--native", type=Path, help="also replay the candidate's captured recurrence input")
     args = p.parse_args()
     ids = tokens(args.prompt)
     ref = {width: read_ref(args.evidence / f"control-cuda-{width}.bin", ids, width) for width in (1, 512)}
@@ -54,6 +55,9 @@ def main():
     meta = reader.fields["qwen4exp.attention.layer_norm_rms_epsilon"]
     eps = np.float32(meta.parts[meta.data[0]][0])
     r = ref[512]
+    n = grouped(args.native) if args.native else None
+    if n is not None and not np.array_equal(n["R0"], r["hc_init"]):
+        raise ValueError("Volta and native prompt residuals differ")
     out = {}
     for layer in range(3):
         base = f"blk.{layer}."
@@ -74,6 +78,16 @@ def main():
             return dequantize(t[name].data, t[name].tensor_type)
 
         _, inj = hc(incoming, w, base + "hc_attn", eps, "f32")
+        if n is not None:
+            if layer == 0:
+                native_in = n["R0"]
+            else:
+                prev = layer - 1
+                native_in = scatter(n[f"R_pending-{prev}"], n[f"ffn_out-{prev}"], n[f"inj_ffn-{prev}"] / 4)
+            if layer == 1:
+                native_in, _, _ = ple(native_in, r["ple_embd"], w, base + "ple", eps, "q8_1")
+            _, native_inj = hc(native_in, w, base + "hc_attn", eps, "f32")
+            native_x = n[f"hc_mixed-{layer}"]
 
         def margin(bo):
             f, _ = hc(scatter(incoming, bo, inj), w, base + "hc_ffn", eps, "f32")
@@ -93,6 +107,19 @@ def main():
                 matched_gdn_margin=margin(mix),
                 replay_margin=margin(full),
             )
+            if n is not None:
+                native_q = project(proj_t, native_x, mode)
+                native_ab_t = t[base + "ssm_beta_alpha.weight"]
+                native_ab = native_x @ dequantize(native_ab_t.data, native_ab_t.tensor_type).T
+                native_gdn = gdn_first_layer(native_q, native_ab, params, eps)
+                bo = project(out_t, native_gdn, mode)
+                f, _ = hc(scatter(native_in, bo, native_inj), w, base + "hc_ffn", eps, "f32")
+                stats[mode]["from_native_input"] = dict(
+                    mixer_vs_capture=score(n[f"mixer_out-{layer}"], bo),
+                    mixer_vs_volta=score(expected, bo),
+                    margin_on_native_residual=cutoff(r[f"hc_mixed-{layer}.ffn"].astype(np.float64) @ router.T,
+                                                     f.astype(np.float64) @ router.T),
+                )
         out[layer] = stats
     print(json.dumps(out, indent=2, allow_nan=False))
 
