@@ -174,7 +174,8 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
 #if FNX_35B
         const bool tracing = fnx::env_flag("FNX_Q35_PREFILL_TRACE");
         const std::string trace_path = std::string(out_path) + ".trace.bin";
-        std::unique_ptr<std::FILE, decltype(&std::fclose)> trace_file(nullptr, std::fclose);
+        const auto close = [](std::FILE* f) { std::fclose(f); };
+        std::unique_ptr<std::FILE, decltype(close)> trace_file(nullptr, close);
         if (tracing) {
             trace_file.reset(std::fopen(trace_path.c_str(), "wbx"));
             if (!trace_file) throw std::runtime_error("could not create " + trace_path);
