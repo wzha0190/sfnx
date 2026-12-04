@@ -13,9 +13,8 @@ from q35_prefill_trace import POSITIONS, load
 from refio import records, tokens
 
 
-def shard_rows(card):
-    # q35_shape.hpp balanced: key-major cuts; local value head IDs are in GGUF order.
-    cuts = (0, 11, 22, 32)
+def shard_rows(card, cuts=(0, 11, 22, 32)):
+    # q35_shape.hpp: key-major cuts; local value head IDs are in GGUF order.
     values = np.array([h for h in range(32) if cuts[card] <= 2 * (h % 16) + h // 16 < cuts[card + 1]])
     keys = np.unique(values % 16)
     span = np.arange(128)
