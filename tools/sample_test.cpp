@@ -31,8 +31,14 @@ int main(int argc, char** argv) {
     const long long lanes_n = fnx::env_int("SAMPLE_TEST_LANES", 1);
     if (lanes_n < 1 || lanes_n > 6) { std::fprintf(stderr, "SAMPLE_TEST_LANES: 1 (Session::generate) or 2..6 (batched windows)\n"); return 2; }
     const int nl = (int) lanes_n;
+#if FNX_35B
+    if (nl != 1 || argv[3][0] != '\0') {
+        std::fprintf(stderr, "35b sample_test uses the sidecar GGUF, an empty VOCAB argument and one lane\n");
+        return 2;
+    }
+#endif
     const fnx::Mtp mtp(m, argv[2], argv[3]);
-    fnx::Engine e(m, 32768, nl);
+    fnx::Engine e(m, FNX_35B ? 4096 : 32768, nl);
     e.mtp_attach(mtp);
     const std::vector<int> prompt = ref_tokens(argv[4]);
     const int seeds = std::atoi(argv[5]), n = std::atoi(argv[6]);
@@ -43,7 +49,30 @@ int main(int argc, char** argv) {
     s.top_k = argc > 9 ? std::atoi(argv[9]) : 20;
     s.pen_present = argc > 10 ? std::atof(argv[10]) : 1.0f;
     const std::vector<int> eos{248044, 248046};
-    fnx::Session sess(e, 4, 7, eos);
+    fnx::Session sess(e, 4, FNX_35B ? 0 : 7, eos);
+#if FNX_35B
+    if (prompt.empty()) { std::fprintf(stderr, "sample_test: empty prompt\n"); return 2; }
+    fnx::GenStats init_stats;
+    sess.read(prompt, init_stats);
+    const auto base = e.save_state(true);
+    // Same cold read and draft cache for both modes; no lookup or prompt cost in the sampling check.
+    std::vector<int> greedy[2];
+    fnx::Sampling control = s;
+    control.temperature = 0.f;
+    for (int mode = 0; mode < 2; ++mode) {
+        e.load_state(*base);
+        sess.speculate = mode == 0;
+        fnx::GenStats st;
+        sess.read(prompt, st);
+        sess.generate(n, control, [&](int t) { greedy[mode].push_back(t); }, nullptr, st);
+        e.reset();
+    }
+    if (greedy[0].empty() || greedy[0] != greedy[1]) {
+        std::fprintf(stderr, "35b sample_test: plain and native MTP greedy outputs differ or are empty\n");
+        return 1;
+    }
+    std::printf("35b sample_test: %zu native-MTP and plain greedy IDs match\n", greedy[0].size());
+#endif
     std::vector<std::map<int, int>> freq[2];
     if (nl > 1) {   // the speculative side as batched windows: nl lanes at a time, each run one lane's
         std::vector<int> lane{0};
@@ -101,6 +130,9 @@ int main(int argc, char** argv) {
         double ms = 0;
         long toks = 0;
         for (int k = 0; k < seeds; ++k) {
+#if FNX_35B
+            e.load_state(*base);
+#endif
             s.seed = 1000003ull * (k + 1) + (uint64_t) mode * 7919ull;
             fnx::GenStats st;
             sess.read(prompt, st);
