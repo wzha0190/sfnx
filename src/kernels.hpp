@@ -35,6 +35,8 @@ constexpr size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
 
 void quantize_q8_1(const float* x, void* q, int n, int rows, void* st);
 #if FNX_35B
+constexpr int Q35_MMQ_GROUP_BYTES = 40;
+void q35_mmq_project(const DW&, const float* x, int live, const int* from, void* packed, float* out, int rows, void* st);
 void q35_pack_q8_1(const void* src, void* dst, const int* from, int live, int padded, int rows, void* st);
 void q35_ff_q8_1(const float* gu, void* hq, int live, int padded, int at, int rows, void* st);
 void q35_ff_half(const float* gu, uint16_t* h, int live, int padded, int at, int rows, void* st);
@@ -112,11 +114,11 @@ struct GdnLanes {
 };
 // gdn_core over those rows at once (qkvz, ab and yq rows by window row; no cut-back snapshots: one row per lane)
 void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st);
+                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st, float* y32 = nullptr);
 // gdn_core over nseg segments of T rows each (gl with row0, snap and hsnap): each segment's rows chain through its lane's
 // state as a window of T rows on that lane alone, its snapshots written for a cut-back
 void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st);
+                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st, float* y32 = nullptr);
 // the same over a prompt chunk of C rows (y32 only, no snapshots): ctl is the chunk's (position, tag) list, its ng groups
 // of MAXT rows from ctl[2]; xc (C rows of ch), sq (C x nv x 4) and chw (gdn_prompt_work_floats: the sub-chunk path's
 // state-free parts, FNX_PF_GDN_CHUNK) are scratch

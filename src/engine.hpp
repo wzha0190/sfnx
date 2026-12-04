@@ -340,6 +340,10 @@ private:
     // pieces of a layer, for the main layers and the draft layer
     void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);
     bool gdn_project_fused(int T, int nv, CardBuf& b, const LayerW& L);
+#if FNX_35B
+    void q35_gdn_input(int T, CardBuf& b, const LayerW& L);
+    void q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L);
+#endif
     void attn_project(int T, CardBuf& b, const LayerW& L, bool fuse);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                    uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);

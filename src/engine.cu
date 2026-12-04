@@ -177,6 +177,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->xq = dalloc<uint8_t>((size_t) P * q8_1_bytes(N));
 #if FNX_35B
         b->ssm_xq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(w.ssm_pack_cols));
+        if (env_flag("FNX_Q35_RECURRENT_MMQ")) {
+            b->q35_mmq = dalloc<uint8_t>((size_t) MAXT * std::max(N, w.ssm_pack_cols) / 32 * Q35_MMQ_GROUP_BYTES);
+            b->q35_rec_out = dalloc<float>((size_t) MAXT * w.nv() * HS);
+        }
         b->ff_xq = dalloc<uint8_t>((size_t) P * q8_1_bytes(w.ff_pack_cols));
 #endif
         b->qkvz = dalloc<float>((size_t) MAXT * (w.conv_ch() + w.nv() * HS));
@@ -938,7 +942,22 @@ static const void* ssm_out_xq(CardBuf& b, const CardW& w, int T) {
 #endif
 }
 
+#if FNX_35B
+void Engine::q35_gdn_input(int T, CardBuf& b, const LayerW& L) {
+    if (b.q35_mmq) q35_mmq_project(L.qkvz, b.mixed, N, nullptr, b.q35_mmq, b.qkvz, T, b.st);
+    else dense(L.qkvz, b.xq, b.qkvz, b, T);
+}
+
+void Engine::q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L) {
+    if (b.q35_mmq) q35_mmq_project(L.ssm_out, b.q35_rec_out, w.nv() * HS, w.ssm_pack32, b.q35_mmq, b.bo_a, T, b.st);
+    else dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
+}
+#endif
+
 bool Engine::gdn_project_fused(int T, int nv, CardBuf& b, const LayerW& L) {
+#if FNX_35B
+    if (b.q35_mmq) return false;
+#endif
     if (!L.qkvz.s.q || 2 * nv > 160 || L.qkvz.n_out < 4096 || L.qkvz.n_out >= 8192) return false;
     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
     return true;
@@ -1076,18 +1095,30 @@ void Engine::enqueue(int T, bool dumps) {
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
+                float* rec_out = nullptr;
+#if FNX_35B
+                rec_out = b.q35_rec_out;
+#endif
                 // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows)
                 if (!gdn_project_fused(T, nv, b, L)) {
                     ck(cudaEventRecord(b.fork, b.st), "fork");
                     ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
                     gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st2);
                     ck(cudaEventRecord(b.join, b.st2), "join");
+#if FNX_35B
+                    q35_gdn_input(T, b, L);
+#else
                     dense(L.qkvz, b.xq, b.qkvz, b, T);
+#endif
                     ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
                 }
                 gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
-                         b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, nullptr, bench_first_snapshot_, compact_snapshots_);
+                         b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, rec_out, bench_first_snapshot_, compact_snapshots_);
+#if FNX_35B
+                q35_gdn_output(T, b, w, L);
+#else
                 dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
+#endif
             } else {
                 attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
             }
@@ -1156,14 +1187,26 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
             if (!is_attn(l)) {
                 const int nv = w.nv();
+                float* rec_out = nullptr;
+#if FNX_35B
+                rec_out = b.q35_rec_out;
+#endif
                 if (!batch_fused_projections() || !gdn_project_fused(T, nv, b, L)) {
                     gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
+#if FNX_35B
+                    q35_gdn_input(T, b, L);
+#else
                     dense(L.qkvz, b.xq, b.qkvz, b, T);
+#endif
                 }
                 float** rec = b.lane_gdn[(size_t) T];
                 const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
-                gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st);
+                gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st, rec_out);
+#if FNX_35B
+                q35_gdn_output(T, b, w, L);
+#else
                 dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
+#endif
             } else {
                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
@@ -1237,18 +1280,30 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
             if (!is_attn(l)) {
                 const int nv = w.nv();
+                float* rec_out = nullptr;
+#if FNX_35B
+                rec_out = b.q35_rec_out;
+#endif
                 if (!batch_fused_projections() || !gdn_project_fused(T, nv, b, L)) {
                     gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
+#if FNX_35B
+                    q35_gdn_input(T, b, L);
+#else
                     dense(L.qkvz, b.xq, b.qkvz, b, T);
+#endif
                 }
                 float** rec = b.lane_gdn[(size_t) T];
                 for (const RowGroup& g : sg.groups) {
                     const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[(size_t) T] + g.s0,
                                       b.seg_row0[(size_t) T] + g.s0, b.snap[l], b.hsnap[l], false, compact_snapshots_};
                     gdn_core_segs(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, g.n,
-                                  g.count, eps, b.st);
+                                  g.count, eps, b.st, rec_out);
                 }
+#if FNX_35B
+                q35_gdn_output(T, b, w, L);
+#else
                 dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
+#endif
             } else {
                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);

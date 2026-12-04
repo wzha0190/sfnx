@@ -959,6 +959,96 @@ void quantize_q8_1(const float* x, void* q, int n, int rows, void* st) {
 }
 
 #if FNX_35B
+struct Q35MmqGroup {
+    int8_t qs[32];
+    float d;
+    float sum;
+};
+static_assert(sizeof(Q35MmqGroup) == Q35_MMQ_GROUP_BYTES);
+
+__global__ void k_q35_mmq_pack(const float* x, int live, const int* from, int blocks, Q35MmqGroup* packed) {
+    const int b = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32, row = blockIdx.y;
+    if (b >= blocks) return;
+    const int src = from ? from[b] : b;
+    const float v = src < 0 ? 0.f : x[(size_t) row * live + src * 32 + lane];
+    const float peak = wmax(fabsf(v));
+    const float inv = peak == 0.f ? 0.f : __fdiv_rn(127.f, peak);
+    const float d = peak == 0.f ? 0.f : __fdiv_rn(1.f, inv);
+    const int q = (int) roundf(v * inv);
+    const float sum = wsum((float) q);  // exactly representable
+    auto& y = packed[(size_t) row * blocks + b];
+    y.qs[lane] = (int8_t) q;
+    if (lane == 0) {
+        y.d = d;
+        y.sum = d * sum;
+    }
+}
+
+template <bool Q4>
+__global__ void k_q35_mmq_project(const uint8_t* weights, size_t row_bytes, int outputs, int blocks,
+                                  const Q35MmqGroup* packed, float* out) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32, t = blockIdx.y;
+    if (row >= outputs) return;
+    const uint8_t* w = weights + (size_t) row * row_bytes;
+    const auto* x = packed + (size_t) t * blocks;
+    float sum = 0.f;
+    for (int b = lane; b < blocks; b += 32) {
+        const uint8_t* p = w + (b / 8) * (Q4 ? 144 : 210);
+        const int g = b % 8;
+        const auto& a = x[b];
+        const auto* v = reinterpret_cast<const int*>(a.qs);
+        if constexpr (Q4) {
+            const uint8_t* s = p + 4;
+            const int sc = g < 4 ? s[g] & 63 : (s[g + 4] & 15) | ((s[g - 4] >> 6) << 4);
+            const int mn = g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) | ((s[g] >> 6) << 4);
+            const auto* q = reinterpret_cast<const unsigned*>(p + 16 + g / 2 * 32);
+            int dot = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                dot = __dp4a((int) ((q[i] >> (4 * (g % 2))) & 0x0f0f0f0fu), v[i], dot);
+            const float d = __half2float(__ushort_as_half(uint16_t(p[0]) | uint16_t(p[1]) << 8));
+            const float m = __half2float(__ushort_as_half(uint16_t(p[2]) | uint16_t(p[3]) << 8));
+            sum += d * (sc * dot) * __half2float(__float2half_rn(a.d)) - m * mn * __half2float(__float2half_rn(a.sum));
+        } else {
+            const int quarter = g % 4, half = g / 4;
+            const auto* lo = p + half * 64 + (quarter % 2) * 32;
+            const auto* hi = p + 128 + half * 32;
+            int dot[2] = {};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                unsigned qword = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int at = i * 4 + j;
+                    const int q = ((lo[at] >> (quarter / 2 * 4)) & 15) | (((hi[at] >> (quarter * 2)) & 3) << 4);
+                    qword |= ((unsigned) (q - 32) & 255u) << (8 * j);
+                }
+                dot[i / 4] = __dp4a((int) qword, v[i], dot[i / 4]);
+            }
+            const int total = (int8_t) p[192 + 2 * g] * dot[0] + (int8_t) p[193 + 2 * g] * dot[1];
+            const float d = __half2float(__ushort_as_half(uint16_t(p[208]) | uint16_t(p[209]) << 8));
+            sum += d * a.d * total;
+        }
+    }
+    sum = wsum(sum);
+    if (lane == 0) out[(size_t) t * outputs + row] = sum;
+}
+
+void q35_mmq_project(const DW& w, const float* x, int live, const int* from, void* packed, float* out, int rows, void* st) {
+    const bool q4 = w.type == T_Q4_K;
+    if ((!q4 && w.type != T_Q6_K) || w.n_in <= 0 || w.n_in % 256 || live <= 0 || live % 32 ||
+        (!from && live != w.n_in) || w.row_bytes != size_t(w.n_in / 256) * (q4 ? 144 : 210))
+        throw std::runtime_error("35b: MMQ recurrent projection has an unexpected native block layout");
+    auto* y = static_cast<Q35MmqGroup*>(packed);
+    const auto s = (cudaStream_t) st;
+    const int blocks = w.n_in / 32;
+    k_q35_mmq_pack<<<dim3((blocks + 7) / 8, rows), 256, 0, s>>>(x, live, from, blocks, y);
+    const dim3 grid((w.n_out + 7) / 8, rows);
+    if (q4) k_q35_mmq_project<true><<<grid, 256, 0, s>>>((const uint8_t*) w.p, w.row_bytes, w.n_out, blocks, y, out);
+    else k_q35_mmq_project<false><<<grid, 256, 0, s>>>((const uint8_t*) w.p, w.row_bytes, w.n_out, blocks, y, out);
+    ck_launch("35b MMQ recurrent projection");
+}
+
 __global__ void k_q35_pack_q8_1(const block_q8_1* src, block_q8_1* dst, const int* from, int live, int padded) {
     const int at = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (at >= padded) return;
@@ -1913,7 +2003,7 @@ void gdn_core(const float* qkvz, const float* ab, float* hist, const float* conv
 }
 
 void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st) {
+                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st, float* y32) {
     if (T < 1 || T > MAXT) throw std::runtime_error("gdn_core_lanes: T out of range");
     if (!gl.S || !gl.hist || !gl.ctl) throw std::runtime_error("gdn_core_lanes: no lane rows");
     int8_t* tq;
@@ -1921,12 +2011,12 @@ void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, cons
     twin_of(yq, nv * HS, tq, td);
     k_gdn_core<1><<<dim3(nv * GDN_Q, T), GDN_THREADS, 0, (cudaStream_t) st>>>(qkvz, ab, nullptr, convw, dt, a, nw, nullptr, (block_q8_1*) yq,
                                                                               nullptr, scratch, nullptr, nullptr, nk, nv, vmap, eps, tq, td,
-                                                                              nullptr, gl);
+                                                                               y32, gl);
     ck_launch("gdn_core_lanes");
 }
 
 void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st) {
+                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st, float* y32) {
     if (nseg < 1 || T < 1 || nseg * T > MAXT) throw std::runtime_error("gdn_core_segs: segments out of range");
     if (!gl.S || !gl.hist || !gl.ctl || !gl.row0 || !gl.snap || !gl.hsnap) throw std::runtime_error("gdn_core_segs: no segment rows");
     cudaStream_t s = (cudaStream_t) st;
@@ -1934,7 +2024,7 @@ void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const
     float* td;
     twin_of(yq, nv * HS, tq, td);
 #define FNX_GDN(t) k_gdn_core<t><<<dim3(nv * GDN_Q, nseg), GDN_THREADS, 0, s>>>(qkvz, ab, nullptr, convw, dt, a, nw, nullptr, (block_q8_1*) yq, \
-                                                                          nullptr, scratch, nullptr, nullptr, nk, nv, vmap, eps, tq, td, nullptr, gl)
+                                                                           nullptr, scratch, nullptr, nullptr, nk, nv, vmap, eps, tq, td, y32, gl)
     switch (T) {
         case 1: FNX_GDN(1); break;
         case 2: FNX_GDN(2); break;
