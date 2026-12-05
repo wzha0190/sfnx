@@ -1,6 +1,5 @@
 """Bitwise check of the MoE FFN replica against the pinned repacked ggml FFN graph."""
 import argparse
-import ctypes as ct
 import json
 from pathlib import Path
 
@@ -18,28 +17,25 @@ def main():
     a = p.parse_args()
     t = {x.name: x for x in GGUFReader(a.model).tensors}
     ref = CpuFfn(a.graph_lib, repack=True)
-    ex = ct.CDLL(str(a.exact_lib))
-    ex.q35_ffn_exact.argtypes = (ct.c_int, ct.c_void_p, ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_int), ct.c_void_p, ct.c_void_p)
+    exact = CpuFfn(a.exact_lib, repack=True, exact=True)
     x = ref_stages(a.capture, (512,))["ffn_in"]
     out = {}
     for layer in (0, 3, 17):
         pref = f"blk.{layer}.ffn_"
         mats = {n.removeprefix(pref).removesuffix(".weight"): w for n, w in t.items() if n.startswith(pref)}
-        bufs = [np.ascontiguousarray(mats[k].data) for k in CpuFfn.names]
-        ptr = (ct.c_void_p * 8)(*(b.ctypes.data for b in bufs))
-        types = (ct.c_int * 8)(*(mats[k].tensor_type.value for k in CpuFfn.names))
-        for rows in (1, 4, 7):
-            xr = np.ascontiguousarray(x[100:100 + rows], dtype="f4")
+        cases = [(str(rows), x[100:100 + rows]) for rows in (1, 4, 7, 8, 36, 42)]
+        # All eight rows share the selected experts, exercising their tiled threshold.
+        cases.append(("8/tiled-expert", np.repeat(x[100:101], 8, axis=0)))
+        for case, xr in cases:
             want_r, want_s = ref(xr, mats)
-            r = np.empty_like(xr)
-            s = np.empty_like(xr)
-            ex.q35_ffn_exact(rows, xr.ctypes.data, ptr, types, r.ctypes.data, s.ctypes.data)
-            out[f"layer{layer}@{rows}"] = dict(types=[mats[k].tensor_type.name for k in CpuFfn.names],
+            r, s = exact(xr, mats)
+            out[f"layer{layer}@{case}"] = dict(types=[mats[k].tensor_type.name for k in CpuFfn.names],
                                                routed=int(np.count_nonzero(r.view("u4") == want_r.view("u4"))),
                                                shared=int(np.count_nonzero(s.view("u4") == want_s.view("u4"))),
                                                of=int(r.size))
     print(json.dumps(out, indent=1))
+    return int(any(row["routed"] != row["of"] or row["shared"] != row["of"] for row in out.values()))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

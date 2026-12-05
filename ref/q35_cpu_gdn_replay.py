@@ -58,9 +58,9 @@ class CpuGdn:
 
 
 class CpuHc:
-    def __init__(self, library):
+    def __init__(self, library, exact=False):
         self.lib = ct.CDLL(str(library))
-        self.fn = self.lib.q35_cpu_hc
+        self.fn = self.lib.q35_hc_exact if exact else self.lib.q35_cpu_hc
         self.fn.argtypes = (ct.c_int, ct.c_float, *(ct.c_void_p,) * 4, ct.c_bool, ct.c_void_p, ct.c_void_p)
         self.fn.restype = ct.c_int
 
@@ -89,13 +89,17 @@ class CpuFfn:
     names = ("gate_inp", "gate_exps", "up_exps", "down_exps",
              "gate_shexp", "up_shexp", "down_shexp", "gate_inp_shexp")
 
-    def __init__(self, library, repack=False):
+    def __init__(self, library, repack=False, exact=False):
         self.lib = ct.CDLL(str(library))
-        self.fn = self.lib.q35_cpu_ffn
+        self.fn = self.lib.q35_ffn_exact if exact else self.lib.q35_cpu_ffn
         self.fn.argtypes = (ct.c_int, ct.c_void_p, ct.POINTER(ct.c_void_p),
-                            ct.POINTER(ct.c_int), ct.c_void_p, ct.c_void_p, ct.c_bool)
+                            ct.POINTER(ct.c_int), ct.c_void_p, ct.c_void_p)
+        if exact and not repack:
+            raise ValueError("the exact FFN replica requires repacked dispatch")
+        self.dispatch = () if exact else (repack,)
+        if not exact:
+            self.fn.argtypes += (ct.c_bool,)
         self.fn.restype = ct.c_int
-        self.repack = repack
 
     def __call__(self, x, matrices):
         n = len(x)
@@ -114,7 +118,7 @@ class CpuFfn:
         ptr = (ct.c_void_p * 8)(*(a.ctypes.data for a in bufs))
         types = (ct.c_int * 8)(*(w.tensor_type.value for w in weight))
         routed, shared = (np.empty_like(x) for _ in range(2))
-        rc = self.fn(n, x.ctypes.data, ptr, types, routed.ctypes.data, shared.ctypes.data, self.repack)
+        rc = self.fn(n, x.ctypes.data, ptr, types, routed.ctypes.data, shared.ctypes.data, *self.dispatch)
         if rc:
             raise RuntimeError(f"CPU GGML FFN failed ({rc})")
         return routed, shared

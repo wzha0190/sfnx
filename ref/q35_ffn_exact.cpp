@@ -7,8 +7,12 @@
 #include <vector>
 
 extern "C" float q35_dot_q6k(int n, const uint8_t* x, const void* y);
+extern "C" float q35_tiled_q6k(int n, const uint8_t* x, const void* y);
 extern "C" float q35_vec_dot_f32(int n, const float* x, const float* y);
 extern "C" float q35_tinyblas_f32(int k, const float* a, const float* b);
+extern "C" void q35_bf16_round(const float* x, uint16_t* y, int n);
+extern "C" float q35_vec_dot_bf16(int n, const uint16_t* x, const uint16_t* y);
+extern "C" float q35_tinyblas_bf16(int n, const uint16_t* x, const uint16_t* y);
 
 namespace {
 constexpr int N = 2048, F = 512, E = 256, K = 8;
@@ -85,24 +89,67 @@ float q4k(const uint8_t* w, const Q8K* y, int blocks, bool gemm) {
 }
 
 // one quantized matrix [out][k] times activation rows by the CPU path for its type and width
-void qmm(int type, const uint8_t* w, int out, int k, const float* x, int rows, float* y, bool grouped) {
+void qmm(int type, const uint8_t* w, int out, int k, const float* x, int rows, float* y,
+         bool grouped, bool tiled_expert = false) {
     const int blocks = k / 256;
     const size_t rb = (size_t) blocks * (type == 12 ? 144 : 210);
     std::vector<Q8K> q((size_t) rows * blocks);
     for (int r = 0; r < rows; ++r) quantize(x + (size_t) r * k, &q[(size_t) r * blocks], k);
     const int full = grouped ? rows - rows % 4 : 0;
+    const auto q6 = (rows >= 8 || tiled_expert) ? q35_tiled_q6k : q35_dot_q6k;
+    #pragma omp parallel for if(rows >= 8) schedule(static)
     for (int r = 0; r < rows; ++r)
         for (int o = 0; o < out; ++o)
             y[(size_t) r * out + o] = type == 12 ? q4k(w + o * rb, &q[(size_t) r * blocks], blocks, r < full)
-                                                 : q35_dot_q6k(k, w + o * rb, &q[(size_t) r * blocks]);
+                                                 : q6(k, w + o * rb, &q[(size_t) r * blocks]);
 }
 }  // namespace
 
+extern "C" void q35_cpu_q4k_exact(int cols, int outputs, int rows, const void* weights,
+                                  const float* input, float* output) {
+    qmm(12, static_cast<const uint8_t*>(weights), outputs, cols, input, rows, output, true);
+}
+
+extern "C" float q35_cpu_silu_exact(float x) {
+    return v_silu(x);
+}
+
+extern "C" int q35_cpu_project(int cols, int outputs, int rows, int type, const void* weights,
+                               const float* input, float* output, bool repack) {
+    if (rows < 1 || rows > 512 || outputs < 1 || cols < 1) return -1;
+    if (type == 12 || type == 14) {
+        if (cols % 256 || (type == 12 && (!repack || outputs % 8))) return -2;
+        qmm(type, static_cast<const uint8_t*>(weights), outputs, cols, input, rows, output, true);
+    } else if (type == 30) {  // BF16
+        const auto* w = static_cast<const uint16_t*>(weights);
+        std::vector<uint16_t> x(size_t(rows) * cols);
+        q35_bf16_round(input, x.data(), rows * cols);
+        auto dot = rows >= 2 && outputs >= 2 && cols % 8 == 0 ? q35_tinyblas_bf16 : q35_vec_dot_bf16;
+        #pragma omp parallel for if(rows >= 8) schedule(static)
+        for (int r = 0; r < rows; ++r)
+            for (int o = 0; o < outputs; ++o)
+                output[size_t(r) * outputs + o] = dot(cols, w + size_t(o) * cols, x.data() + size_t(r) * cols);
+    } else if (type == 0) {  // F32
+        const auto* w = static_cast<const float*>(weights);
+        auto dot = rows >= 2 && outputs >= 2 && cols % 8 == 0 ? q35_tinyblas_f32 : q35_vec_dot_f32;
+        #pragma omp parallel for if(rows >= 8) schedule(static)
+        for (int r = 0; r < rows; ++r)
+            for (int o = 0; o < outputs; ++o)
+                output[size_t(r) * outputs + o] = dot(cols, w + size_t(o) * cols, input + size_t(r) * cols);
+    } else {
+        return -2;
+    }
+    return 0;
+}
+
 extern "C" int q35_ffn_exact(int rows, const float* x, const void* const* weights, const int* types,
                              float* routed, float* shared) {
+    if (rows < 1 || rows > 512) return -1;
     const float* router = (const float*) weights[0];
     std::vector<float> probs(E);
-    std::vector<float> act(F), g(F), u(F), down(N), acc(N);
+    std::vector<int> selected(size_t(rows) * K);
+    std::vector<float> selected_weights(size_t(rows) * K);
+    int counts[E] = {};
     for (int t = 0; t < rows; ++t) {
         const float* xr = x + (size_t) t * N;
         for (int e = 0; e < E; ++e)
@@ -127,19 +174,30 @@ extern "C" int q35_ffn_exact(int rows, const float* x, const void* const* weight
         const float denom = std::max((float) ds, 6.103515625e-5f);
         for (int k = 0; k < K; ++k) {
             const int e = ids[k];
+            selected[t * K + k] = e;
+            selected_weights[t * K + k] = probs[e] / denom;
+            ++counts[e];
+        }
+    }
+    #pragma omp parallel for if(rows >= 8) schedule(dynamic, 4)
+    for (int t = 0; t < rows; ++t) {
+        const float* xr = x + size_t(t) * N;
+        float act[F], g[F], u[F], down[N], acc[N];
+        for (int k = 0; k < K; ++k) {
+            const int e = selected[t * K + k];
             const size_t gu_bytes = (size_t) F * (N / 256) * (types[1] == 12 ? 144 : 210);
             const size_t dn_bytes = (size_t) N * (F / 256) * (types[3] == 12 ? 144 : 210);
-            qmm(types[1], (const uint8_t*) weights[1] + e * gu_bytes, F, N, xr, 1, g.data(), false);
-            qmm(types[2], (const uint8_t*) weights[2] + e * gu_bytes, F, N, xr, 1, u.data(), false);
+            qmm(types[1], (const uint8_t*) weights[1] + e * gu_bytes, F, N, xr, 1, g, false, counts[e] >= 8);
+            qmm(types[2], (const uint8_t*) weights[2] + e * gu_bytes, F, N, xr, 1, u, false, counts[e] >= 8);
             for (int i = 0; i < F; ++i) act[i] = v_silu(g[i]) * u[i];
-            qmm(types[3], (const uint8_t*) weights[3] + e * dn_bytes, N, F, act.data(), 1, down.data(), false);
-            const float wgt = probs[e] / denom;
+            qmm(types[3], (const uint8_t*) weights[3] + e * dn_bytes, N, F, act, 1, down, false, counts[e] >= 8);
+            const float wgt = selected_weights[t * K + k];
             for (int i = 0; i < N; ++i) {
                 const float v = down[i] * wgt;
                 acc[i] = k == 0 ? v : acc[i] + v;
             }
         }
-        std::memcpy(routed + (size_t) t * N, acc.data(), N * 4);
+        std::memcpy(routed + (size_t) t * N, acc, sizeof acc);
     }
     // shared expert: dense, so the grouped GEMM applies to full groups of four rows
     std::vector<float> sg((size_t) rows * F), su((size_t) rows * F), sa((size_t) rows * F), so((size_t) rows * N);

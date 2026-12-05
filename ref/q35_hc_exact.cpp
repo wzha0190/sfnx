@@ -41,6 +41,7 @@ float rms_scale(const float* x, int n, float eps) {
 void bf16_mm(const uint16_t* w, int out, int k, const float* x, int rows, float* y, int ldy) {
     std::vector<uint16_t> xb((size_t) rows * k);
     for (int r = 0; r < rows; ++r) q35_bf16_round(x + (size_t) r * k, &xb[(size_t) r * k], k);
+    #pragma omp parallel for if(rows >= 8) schedule(static)
     for (int r = 0; r < rows; ++r)
         for (int o = 0; o < out; ++o)
             y[(size_t) r * ldy + o] = rows == 1 ? q35_vec_dot_bf16(k, w + (size_t) o * k, &xb[0])

@@ -90,8 +90,9 @@ extern "C" int q35_cpu_ple(int rows, float eps, const float* residual, const flo
                            const float* initial, float* output, float* tail) {
     constexpr int H = 2048, S = 4, D = H * S, K = 4, L = 3, HIST = (K - 1) * L;
     if (rows < 1 || rows > 512 || !(eps > 0)) return -1;
+    // The im2col buffer alone takes K * D floats per row in the materialized graph.
     std::unique_ptr<ggml_context, decltype(&ggml_free)> mem(
-        ggml_init({size_t(32 << 20) + size_t(rows) * D * 19 * sizeof(float), nullptr, false}), ggml_free);
+        ggml_init({size_t(32 << 20) + size_t(rows) * D * 22 * sizeof(float), nullptr, false}), ggml_free);
     if (!mem) return -2;
     auto* ctx = mem.get();
     auto tensor = [&](ggml_type type, int x, int y, int z, const void* data) {
@@ -195,8 +196,10 @@ extern "C" int q35_cpu_ffn(int rows, const float* mixed, const void* const* weig
                            float* routed, float* shared, bool repack) {
     constexpr int N = 2048, F = 512, E = 256, K = 8;
     if (rows < 1 || rows > 512) return -1;
+    // Account for both K-wide down/weighted tensors and the K-1 ordered sums.
+    constexpr size_t row_floats = (3 * K + 2) * N + (3 * K + 3) * F + 4 * E;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> mem(
-        ggml_init({size_t(16 << 20) + size_t(rows) * (20 * N + 4 * E + 3 * K * F) * sizeof(float), nullptr, false}), ggml_free);
+        ggml_init({size_t(16 << 20) + size_t(rows) * row_floats * sizeof(float), nullptr, false}), ggml_free);
     if (!mem) return -2;
     auto* ctx = mem.get();
     buffer keep[] = {{nullptr, ggml_backend_buffer_free}, {nullptr, ggml_backend_buffer_free},

@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "../src/q35_quant.hpp"
+
 namespace {
 constexpr int QK = 256;
 struct Q8K { float d; int8_t qs[QK]; int16_t bsums[QK / 16]; };
@@ -91,4 +93,20 @@ extern "C" float q35_dot_q6k(int n, const uint8_t* x, const Q8K* y) {
         for (int l = 0; l < 8; ++l) acc[l] = std::fma(d, float(lane[l]), acc[l]);
     }
     return hsum8(acc);
+}
+
+// ggml-cpu/tiled AVX2 epilogue: reduce all integer lanes in a K block before
+// multiplying by the weight scale, then FMA the activation scale into the output.
+extern "C" float q35_tiled_q6k(int n, const uint8_t* x, const Q8K* y) {
+    float acc = 0;
+    for (int b = 0; b < n / QK; ++b) {
+        const uint8_t* block = x + size_t(b) * 210;
+        int sum = 0;
+        for (int i = 0; i < QK; ++i) {
+            const auto q = fnx::q35::q6_k_components(block, i);
+            sum += q.scale * q.code * y[b].qs[i];
+        }
+        acc = std::fma(half(block + 208) * float(sum), y[b].d, acc);
+    }
+    return acc;
 }

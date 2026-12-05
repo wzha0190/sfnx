@@ -71,6 +71,7 @@ extern "C" int q35_cpu_gdn(int rows, float eps, const float* qkvz, const float* 
                            const float* history, const float* prior, float* result, float* state) {
     if (rows < 1 || rows > 512 || !(eps > 0)) return -1;
     std::vector<float> mixed((size_t) rows * C);
+    #pragma omp parallel for if(rows >= 8) schedule(static)
     for (int c = 0; c < C; ++c) {
         float p[512 + W - 1];
         for (int i = 0; i < W - 1; ++i) p[i] = history ? history[i * C + c] : 0.f;
@@ -93,6 +94,7 @@ extern "C" int q35_cpu_gdn(int rows, float eps, const float* qkvz, const float* 
     if (prior) std::memcpy(S.data(), prior, S.size() * 4);
     std::vector<float> y((size_t) rows * Z);
     const float qscale = 1.0f / std::sqrt((float) H);
+    #pragma omp parallel for if(rows >= 8) schedule(static)
     for (int h = 0; h < V; ++h) {
         float* M = &S[(size_t) h * H * H];
         const int kh = h % K;

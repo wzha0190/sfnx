@@ -1,6 +1,7 @@
-"""Teacher-forced host oracle for short prompts; never grants native acceptance."""
+"""Teacher-forced CPU-order oracle for frozen text prompts; does not grant native acceptance."""
 
 import argparse
+import ctypes as ct
 import json
 import struct
 from pathlib import Path
@@ -15,12 +16,15 @@ from refio import records, tokens
 
 
 class Decode:
-    def __init__(self, model, library):
+    def __init__(self, model, library, exact_library=None, attention_only=False):
         self.reader = GGUFReader(model)
         self.t = {t.name: t for t in self.reader.tensors}
-        self.hc, self.ffn = CpuHc(library), CpuFfn(library, repack=True)
-        self.gdn, self.ple = CpuGdn(library), CpuPle(library)
-        self.dot, self.attn = CpuGraph(library, repack=True), CpuAttention(library)
+        exact = exact_library is not None and not attention_only
+        ops = exact_library if exact else library
+        self.hc, self.ffn = CpuHc(ops, exact=exact), CpuFfn(ops, repack=True, exact=exact)
+        self.gdn, self.ple = CpuGdn(ops), CpuPle(ops)
+        self.dot = CpuGraph(ops, repack=True)
+        self.attn = ExactAttention(exact_library) if exact_library else CpuAttention(library)
         self.eps = self.field("attention.layer_norm_rms_epsilon")
         self.rope = self.field("rope.freq_base")
         self.scale = self.field("attention.scale", default=0) or 256 ** -.5
@@ -34,6 +38,7 @@ class Decode:
         self.ple_history = None
         self.recurrent = {}
         self.attention = {}
+        self.index_keys = {}
 
     def field(self, name, default=None, array=False):
         f = self.reader.fields.get("qwen4exp." + name)
@@ -76,8 +81,8 @@ class Decode:
 
     def step(self, ids, emit):
         n = len(ids)
-        if not 0 < n <= 512 or len(self.ids) + n > 512:
-            raise ValueError("teacher probe supports only short sequences below QSA budget")
+        if not 0 < n <= 512 or (not isinstance(self.attn, ExactAttention) and len(self.ids) + n > 512):
+            raise ValueError("the ggml replay wrapper supports at most 512 tokens")
         residual, emb = self.inputs(ids)
         self.ids.extend(ids)
         for layer in range(40):
@@ -102,8 +107,22 @@ class Decode:
                     k = np.concatenate((k0, k))
                     v = np.concatenate((v0, v))
                 self.attention[layer] = k, v
-                y = self.attn(qg, k, v, self.w(p + "attn_q_norm.weight"), self.w(p + "attn_k_norm.weight"),
-                              self.eps, self.rope, self.scale)
+                args = (qg, k, v, self.w(p + "attn_q_norm.weight"), self.w(p + "attn_k_norm.weight"),
+                        self.eps, self.rope, self.scale)
+                if isinstance(self.attn, ExactAttention):
+                    ip = p + "indexer."
+                    keys = self.dot(self.t[ip + "k_proj.weight"], x)
+                    if layer in self.index_keys:
+                        keys = np.concatenate((self.index_keys[layer], keys))
+                    self.index_keys[layer] = keys
+                    mask = None
+                    if len(k) >= 2052:  # First complete pool beyond the budget.
+                        mask = self.attn.mask(self.dot(self.t[ip + "q_proj.weight"], x), keys,
+                                              self.w(ip + "q_norm.weight"), self.w(ip + "k_norm.weight"),
+                                              self.eps, self.rope)
+                    y = self.attn(*args, mask=mask)
+                else:
+                    y = self.attn(*args)
                 y = self.dot(self.t[p + "attn_output.weight"], y)
             if layer == 39:
                 if not emit:
@@ -120,6 +139,36 @@ class Decode:
             residual = self.dot.scatter(residual, f + shared, inj)
         x, _ = self.hc(residual, self.t, "output_hc", self.eps, head=True)
         return self.dot(self.t["output.weight"], x)[0]
+
+
+class ExactAttention:
+    def __init__(self, library):
+        self.lib = ct.CDLL(str(library))
+        self.run = self.lib.q35_attn_exact_masked
+        self.run.argtypes = (ct.c_int,) * 4 + (ct.c_float,) * 3 + (ct.c_void_p,) * 7
+        self.run.restype = ct.c_int
+        self.select = self.lib.q35_qsa_exact_mask
+        self.select.argtypes = (ct.c_int,) * 2 + (ct.c_float,) * 2 + (ct.c_void_p,) * 5
+        self.select.restype = ct.c_int
+
+    def mask(self, q, k, q_norm, k_norm, eps, base):
+        result = np.empty((len(q), len(k)), "u1")
+        rc = self.select(len(q), len(k), eps, base,
+                         *(a.ctypes.data for a in (q, k, q_norm, k_norm, result)))
+        if rc:
+            raise RuntimeError(f"CPU-order QSA selection failed ({rc})")
+        return result
+
+    def __call__(self, q, k, v, q_norm, k_norm, eps, base, scale, mask):
+        padded = (len(k) + 255) // 256 * 256
+        result = np.empty((len(q), 4096), "f4")
+        # Frozen CPU LGR capture used eight threads, also on the decode path.
+        rc = self.run(len(q), len(k), padded, 8, eps, base, scale,
+                      *(a.ctypes.data for a in (q, k, v, q_norm, k_norm, result)),
+                      None if mask is None else mask.ctypes.data)
+        if rc:
+            raise RuntimeError(f"CPU-order attention failed ({rc})")
+        return result
 
 
 def compare(engine, gate, fixture, width, limit, tap=None, matched_tag=None):
@@ -155,13 +204,17 @@ def compare(engine, gate, fixture, width, limit, tap=None, matched_tag=None):
         actual = (row[0], top, lse, data)
         error = measure(row, actual)
         bounds = envelope[i]["limit"]
-        rows.append({"max_abs": error[0], "bkl": error[1], "greedy": top, "allowed": envelope[i]["top"],
+        frozen_bits = np.asarray(row[3], dtype="f4").view("u4")
+        bit_differences = int(np.count_nonzero(logits.view("u4") != frozen_bits))
+        rows.append({"max_abs": error[0], "bkl": error[1], "bit_differences": bit_differences,
+                     "greedy": top, "allowed": envelope[i]["top"],
                      "violates_pair": any(a > b for a, b in zip(error, bounds, strict=True)),
                      "violates_greedy": top not in envelope[i]["top"]})
         if match is not None:
             ma, kl = measure(next(match), actual)
             rows[-1]["matched_control"] = {"max_abs": ma, "bkl": kl}
-        print(f"prompt width {width} teacher row {i}: max abs {error[0]:.9g} KL {error[1]:.9g}", flush=True)
+        print(f"prompt width {width} teacher row {i}: max abs {error[0]:.9g} KL {error[1]:.9g}; "
+              f"{bit_differences} unequal float bit patterns", flush=True)
         if i + 1 < limit:
             logits = engine.step([row[0]], True)
     return rows
@@ -175,8 +228,13 @@ if __name__ == "__main__":
     p.add_argument("--limit", type=int, choices=range(1, 17), default=16)
     p.add_argument("--tap", type=Path)
     p.add_argument("--matched-control", choices=("cpu-incremental",))
+    p.add_argument("--exact-library", type=Path)
+    p.add_argument("--attention-only", action="store_true",
+                   help="use the replica only for attention and sparse selection")
     a = p.parse_args()
-    e = Decode(a.model, a.library)
+    if a.attention_only and not a.exact_library:
+        p.error("--attention-only requires --exact-library")
+    e = Decode(a.model, a.library, a.exact_library, a.attention_only)
     r = compare(e, a.gate, a.fixture, a.width, a.limit, a.tap, a.matched_control)
     with a.out.open("x") as f:
         json.dump({"width": a.width, "prompt": a.fixture.stem, "rows": r}, f, indent=2, allow_nan=False)

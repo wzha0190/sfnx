@@ -2,6 +2,8 @@
 // bit for bit, device results with the pinned ggml CPU values in a fixture from
 // ref/q35_exact_fixture.py, and the device glibc expf/log1pf ports with the host libm over all
 // 2^32 inputs. Build: nvcc -O3 -arch=sm_70 -fmad=false -std=c++17. Exit 0 only if all match.
+#include "../src/q35_cpu_attention.cuh"
+#include "../src/q35_cpu_order.cuh"
 #include "../src/q35_glibc_math.hpp"
 
 #include <cuda_fp16.h>
@@ -23,8 +25,7 @@ namespace g = fnx::q35::glibc;
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) throw std::runtime_error(std::string(#x) + ": " + cudaGetErrorString(e_)); } while (0)
 
-struct Q8K { float d; int8_t qs[256]; int16_t bsums[16]; };
-static_assert(sizeof(Q8K) == 292);
+using Q8K = fnx::q35::Q8KBlock;
 
 // ---------------------------------------------------------------- transcendental ports
 __global__ void k_math(uint32_t base, uint32_t n, float* e, float* l) {
@@ -50,93 +51,20 @@ __global__ void k_q8k(const float* x, Q8K* y, int blocks) {
     const float iscale = __fdiv_rn(-127.f, max);
     for (int j = 0; j < 256; ++j) {
         const int q = __float2int_rn(__fmul_rn(iscale, v[j]));
-        o.qs[j] = (int8_t) min(127, q);
+        o.codes[j] = (int8_t) min(127, q);
     }
     for (int j = 0; j < 16; ++j) {
         int s = 0;
-        for (int i = 0; i < 16; ++i) s += o.qs[16 * j + i];
-        o.bsums[j] = (int16_t) s;
+        for (int i = 0; i < 16; ++i) s += o.codes[16 * j + i];
+        o.sums[j] = (int16_t) s;
     }
-    o.d = __fdiv_rn(1.f, iscale);
-}
-
-__device__ float hf(const uint8_t* p) { return __half2float(__ushort_as_half((uint16_t) (p[0] | p[1] << 8))); }
-
-__device__ void k4_scales(const uint8_t* s, int sc[8], int mn[8]) {
-    for (int gi = 0; gi < 8; ++gi) {
-        sc[gi] = gi < 4 ? s[gi] & 63 : (s[gi + 4] & 15) | ((s[gi - 4] >> 6) << 4);
-        mn[gi] = gi < 4 ? s[gi + 4] & 63 : (s[gi + 4] >> 4) | ((s[gi] >> 6) << 4);
-    }
-}
-
-// ---------------------------------------------------------------- Q4_K, repacked CPU orders
-// GEMV: one FMA per 256-value block; GEMM: one per 64-value sub-block pair. Scale and min terms
-// accumulate separately and subtract at the end.
-template <bool GEMM>
-__global__ void k_q4k(const uint8_t* w, const Q8K* y, float* out, int cols, int blocks) {
-    const int o = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
-    if (o >= cols) return;
-    float acc = 0.f, accm = 0.f;
-    for (int b = 0; b < blocks; ++b) {
-        const uint8_t* p = w + ((size_t) o * blocks + b) * 144;
-        const Q8K& a = y[(size_t) r * blocks + b];
-        int sc[8], mn[8];
-        k4_scales(p + 4, sc, mn);
-        const float d = __fmul_rn(hf(p), a.d), dm = __fmul_rn(hf(p + 2), a.d);
-        int prod[4] = {}, offs[4] = {};
-        for (int gi = 0; gi < 8; ++gi) {
-            int s = 0;
-            for (int i = 0; i < 32; ++i) s += ((p[16 + gi / 2 * 32 + i] >> (4 * (gi % 2))) & 15) * a.qs[32 * gi + i];
-            prod[gi / 2] += sc[gi] * s;
-            offs[gi / 2] += mn[gi] * (a.bsums[2 * gi] + a.bsums[2 * gi + 1]);
-        }
-        if (GEMM) {
-            for (int j = 0; j < 4; ++j) {
-                acc = __fmaf_rn((float) prod[j], d, acc);
-                accm = __fmaf_rn((float) offs[j], dm, accm);
-            }
-        } else {
-            acc = __fmaf_rn((float) (prod[0] + prod[1] + prod[2] + prod[3]), d, acc);
-            accm = __fmaf_rn((float) (offs[0] + offs[1] + offs[2] + offs[3]), dm, accm);
-        }
-    }
-    out[(size_t) r * cols + o] = __fsub_rn(acc, accm);
+    o.scale = __fdiv_rn(1.f, iscale);
 }
 
 __device__ float hsum8(const float* a) {
     float x[4];
     for (int i = 0; i < 4; ++i) x[i] = __fadd_rn(a[i + 4], a[i]);
     return __fadd_rn(__fadd_rn(x[0], x[2]), __fadd_rn(x[1], x[3]));
-}
-
-// ---------------------------------------------------------------- Q6_K, AVX2 vec_dot (eight int lanes)
-__global__ void k_q6k(const uint8_t* w, const Q8K* y, float* out, int cols, int blocks) {
-    const int o = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
-    if (o >= cols) return;
-    float acc[8] = {};
-    for (int b = 0; b < blocks; ++b) {
-        const uint8_t* p = w + ((size_t) o * blocks + b) * 210;
-        const uint8_t *ql = p, *qh = p + 128;
-        const int8_t* sc = (const int8_t*) (p + 192);
-        const Q8K& a = y[(size_t) r * blocks + b];
-        const float d = __fmul_rn(a.d, hf(p + 208));
-        int lane[8];
-        for (int l = 0; l < 8; ++l) lane[l] = -32 * (a.bsums[2 * l] * sc[2 * l] + a.bsums[2 * l + 1] * sc[2 * l + 1]);
-        for (int j = 0; j < 2; ++j) {
-            const uint8_t *l1 = ql + 64 * j, *l2 = ql + 64 * j + 32, *h = qh + 32 * j;
-            const int8_t* q8 = a.qs + 128 * j;
-            const int is = 8 * j;
-            for (int t = 0; t < 32; ++t) {
-                const int v0 = (l1[t] & 15) | ((h[t] & 3) << 4), v1 = (l2[t] & 15) | (((h[t] >> 2) & 3) << 4);
-                const int v2 = (l1[t] >> 4) | (((h[t] >> 4) & 3) << 4), v3 = (l2[t] >> 4) | (((h[t] >> 6) & 3) << 4);
-                const int s = t / 16;
-                lane[t / 4] += sc[is + s] * v0 * q8[t] + sc[is + 2 + s] * v1 * q8[32 + t] +
-                               sc[is + 4 + s] * v2 * q8[64 + t] + sc[is + 6 + s] * v3 * q8[96 + t];
-            }
-        }
-        for (int l = 0; l < 8; ++l) acc[l] = __fmaf_rn(d, (float) lane[l], acc[l]);
-    }
-    out[(size_t) r * cols + o] = hsum8(acc);
 }
 
 // ---------------------------------------------------------------- BF16 and F32
@@ -322,19 +250,78 @@ static int compare(const char* name, const float* dev, const float* want, size_t
     return same != n;
 }
 
+static int check_attention(const Fixture& f) {
+    namespace q35 = fnx::q35;
+    size_t n;
+    const float* meta = f.get<float>("attn_params", n);
+    const float eps = meta[0], base = meta[1], scale = meta[2];
+    const float decay = std::pow(base, -2.f / q35::attn_rot);
+    const float* q_norm = f.get<float>("attn_q_norm", n);
+    auto* dq_norm = up<float>(q_norm, n * sizeof(float));
+    const float* k_norm = f.get<float>("attn_k_norm", n);
+    auto* dk_norm = up<float>(k_norm, n * sizeof(float));
+    int fail = 0;
+    for (const std::string label : {"online", "split", "tiled"}) {
+        const std::string p = "attn_" + label + "_";
+        const float* qg = f.get<float>(p + "q", n);
+        const int rows = n / (2 * q35::attn_heads * q35::attn_dim);
+        float* dqg = up<float>(qg, n * sizeof(float)), *dq, *dout;
+        CK(cudaMalloc(&dq, n * sizeof(float) / 2));
+        CK(cudaMalloc(&dout, n * sizeof(float) / 2));
+        const float* k = f.get<float>(p + "k", n);
+        const int kv = n / (q35::attn_kv_heads * q35::attn_dim);
+        float* dk_raw = up<float>(k, n * sizeof(float));
+        const float* v = f.get<float>(p + "v", n);
+        float* dv_raw = up<float>(v, n * sizeof(float));
+        __half* dk, *dv;
+        CK(cudaMalloc(&dk, n * sizeof(__half)));
+        CK(cudaMalloc(&dv, n * sizeof(__half)));
+        std::vector<float> angles(size_t(kv) * q35::attn_rot);
+        for (int pos = 0; pos < kv; ++pos) {
+            float theta = float(pos);
+            for (int j = 0; j < q35::attn_rot; j += 2) {
+                angles[pos * q35::attn_rot + j] = std::cos(theta);
+                angles[pos * q35::attn_rot + j + 1] = std::sin(theta);
+                theta *= decay;
+            }
+        }
+        float* dr = up<float>(angles.data(), angles.size() * sizeof(float));
+        q35::prepare_cpu_attention<true><<<rows * q35::attn_heads, q35::attn_dim>>>(
+            dqg, nullptr, dq_norm, dr, eps, kv - rows, dq, nullptr, nullptr);
+        q35::prepare_cpu_attention<false><<<kv * q35::attn_kv_heads, q35::attn_dim>>>(
+            dk_raw, dv_raw, dk_norm, dr, eps, 0, nullptr, dk, dv);
+        q35::run_cpu_attention<<<dim3(rows, q35::attn_heads), q35::attn_dim>>>(
+            dq, dk, dv, dqg, rows, kv, (kv + 255) / 256 * 256, 2, scale, nullptr, dout);
+        CK(cudaGetLastError());
+        const float* want = f.get<float>(p + "out", n);
+        fail |= compare(("attention " + label).c_str(), dout, want, n);
+        void* buffers[] = {dqg, dq, dout, dk_raw, dv_raw, dr};
+        for (void* dev : buffers) CK(cudaFree(dev));
+        CK(cudaFree(dk));
+        CK(cudaFree(dv));
+    }
+    CK(cudaFree(dq_norm));
+    CK(cudaFree(dk_norm));
+    return fail;
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2) { std::fprintf(stderr, "usage: q35_exact_probe FIXTURE_STEM\n"); return 2; }
+    const bool kernels_only = argc == 3 && std::string(argv[2]) == "--kernels-only";
+    if (argc != 2 && !kernels_only) {
+        std::fprintf(stderr, "usage: q35_exact_probe FIXTURE_STEM [--kernels-only]\n");
+        return 2;
+    }
     int ndev = 0; CK(cudaGetDeviceCount(&ndev));
     cudaDeviceProp prop{}; CK(cudaGetDeviceProperties(&prop, 0));
     if (prop.major != 7 || prop.minor != 0) throw std::runtime_error("SM70 required");
     std::string stem = argv[1];
     if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, ".bin") == 0) stem.resize(stem.size() - 4);
     const Fixture f = load(stem);
-    int fail = 0;
+    int fail = check_attention(f);
     size_t n;
 
     // exhaustive transcendental ports, in 2^28 chunks
-    {
+    if (!kernels_only) {
         const uint32_t chunk = 1u << 28;
         float *de, *dl; CK(cudaMalloc(&de, chunk * 4ull)); CK(cudaMalloc(&dl, chunk * 4ull));
         std::vector<float> he(chunk), hl(chunk);
@@ -377,22 +364,27 @@ int main(int argc, char** argv) {
         const uint8_t* w = f.get<uint8_t>("q4k_w", n); const int cols = (int) (n / (blocks * 144));
         uint8_t* dw = up<uint8_t>(w, n);
         float* dout; CK(cudaMalloc(&dout, 4ull * rows * cols));
-        k_q4k<false><<<dim3((cols + 127) / 128, 1), 128>>>(dw, dq, dout, cols, blocks);
+        fnx::q35::project_cpu_order<true><<<dim3((cols + 15) / 16, 1), 128>>>(dw, dq, dout, blocks, cols, 1, 0);
         fail |= compare("q4k gemv", dout, f.get<float>("q4k_gemv", n), (size_t) cols);
-        k_q4k<true><<<dim3((cols + 127) / 128, rows), 128>>>(dw, dq, dout, cols, blocks);
+        fnx::q35::project_cpu_order<true><<<dim3((cols + 15) / 16, rows), 128>>>(dw, dq, dout, blocks, cols, rows, 0);
         fail |= compare("q4k gemm", dout, f.get<float>("q4k_gemm", n), (size_t) rows * cols);
     }
     // Q6_K
-    {
-        const float* x = f.get<float>("q6k_x", n); const int rows = 2, k = (int) (n / rows), blocks = k / 256;
+    for (const bool tiled : {false, true}) {
+        const char* input = tiled ? "q6k_tiled_x" : "q6k_x";
+        const char* result = tiled ? "q6k_tiled_out" : "q6k_out";
+        const float* x = f.get<float>(input, n);
+        const int rows = tiled ? 8 : 2, k = (int) (n / rows), blocks = k / 256;
         float* dx = up<float>(x, n * 4);
         Q8K* dq; CK(cudaMalloc(&dq, sizeof(Q8K) * rows * blocks));
         k_q8k<<<rows * blocks, 32>>>(dx, dq, rows * blocks);
         const uint8_t* w = f.get<uint8_t>("q6k_w", n); const int cols = (int) (n / (blocks * 210));
         uint8_t* dw = up<uint8_t>(w, n);
         float* dout; CK(cudaMalloc(&dout, 4ull * rows * cols));
-        k_q6k<<<dim3((cols + 127) / 128, rows), 128>>>(dw, dq, dout, cols, blocks);
-        fail |= compare("q6k vec_dot", dout, f.get<float>("q6k_out", n), (size_t) rows * cols);
+        const dim3 grid((cols + 15) / 16, rows);
+        if (tiled) fnx::q35::project_cpu_order<false, true><<<grid, 128>>>(dw, dq, dout, blocks, cols, rows, 0);
+        else       fnx::q35::project_cpu_order<false><<<grid, 128>>>(dw, dq, dout, blocks, cols, rows, 0);
+        fail |= compare(tiled ? "q6k tiled" : "q6k vec_dot", dout, f.get<float>(result, n), (size_t) rows * cols);
     }
     // BF16 and F32
     for (int bf = 1; bf >= 0; --bf) {

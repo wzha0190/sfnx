@@ -10,7 +10,7 @@ import numpy as np
 from gguf import GGUFReader, dequantize
 
 from q35_cpu_dot_replay import CpuDot
-from q35_cpu_gdn_replay import CpuGdn, CpuGraph
+from q35_cpu_gdn_replay import CpuAttention, CpuGdn, CpuGraph
 from q35_recurrent_trace_replay import ref_stages
 
 
@@ -39,13 +39,16 @@ def main():
     put("q4k_q8k", dot.q8k_rows(x).reshape(len(x), -1))
     put("q4k_gemv", graph(w, x[:1]))
     put("q4k_gemm", graph(w, x))
-    # Q6_K vec_dot at every width, real attention inputs
+    # Q6_K uses vec_dot at small widths and the tiled AVX2 path at widths >= 8.
     w6 = t["blk.0.attn_qkv_gate.weight"]
     assert w6.tensor_type.name == "Q6_K"
     x6 = ref["attn_in"][[3, 100]].astype("f4")
     put("q6k_w", np.asarray(w6.data).view(np.uint8))
     put("q6k_x", x6)
     put("q6k_out", dot(w6, x6))
+    x6_tiled = ref["attn_in"][[3, 100, 128, 211, 277, 301, 409, 511]].astype("f4")
+    put("q6k_tiled_x", x6_tiled)
+    put("q6k_tiled_out", graph(w6, x6_tiled))
     # BF16 HC down/inject: one row (vec_dot_bf16) and four rows (tinyBLAS)
     wb = t["blk.0.hc_attn_down_inject.weight"]
     xb = (rng.standard_normal((4, 8192)) * 0.7).astype("f4")
@@ -73,6 +76,24 @@ def main():
     put("gdn_out", out)
     put("gdn_state", state)
     put("gdn_eps", np.array([eps], "f4"))
+    # Each dispatch path: online, two-way split-KV, and tiled prompt.
+    attention = CpuAttention(a.graph_lib)
+    meta = g.fields["qwen4exp.rope.freq_base"]
+    base = np.float32(meta.parts[meta.data[0]][0])
+    scale = np.float32(256 ** -0.5)
+    q_norm = t["blk.3.attn_q_norm.weight"].data.astype("f4")
+    k_norm = t["blk.3.attn_k_norm.weight"].data.astype("f4")
+    put("attn_params", np.array([eps, base, scale], "f4"))
+    put("attn_q_norm", q_norm)
+    put("attn_k_norm", k_norm)
+    for label, rows, kv in (("online", 36, 36), ("split", 1, 311), ("tiled", 83, 393)):
+        prefix = f"attn_{label}_"
+        q = rng.standard_normal((rows, 8192), dtype="f4")
+        k = rng.standard_normal((kv, 512), dtype="f4")
+        v = rng.standard_normal((kv, 512), dtype="f4")
+        for name, data in (("q", q), ("k", k), ("v", v)):
+            put(prefix + name, data)
+        put(prefix + "out", attention(q, k, v, q_norm, k_norm, eps, base, scale))
     offset = 0
     with (a.out.with_suffix(".bin")).open("xb") as blob, (a.out.with_suffix(".txt")).open("x") as manifest:
         for name, value in arrays.items():
