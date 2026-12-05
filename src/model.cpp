@@ -805,6 +805,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     c.ssm_pack_cols = q35_plan.recurrent_out.padded();
     c.q35_rec_q8k = env_flag("FNX_Q35_REC_Q8K");
     c.q35_qkvz_q8k = env_flag("FNX_Q35_QKVZ_Q8K");
+    c.q35_qkvz_cpu_order = env_flag("FNX_Q35_QKVZ_CPU_ORDER");
     if (c.q35_rec_q8k) {
         if (c.ssm_pack_cols != c.nv() * HS)
             throw std::runtime_error("35b: Q8_K recurrence requires complete original blocks");
@@ -1363,6 +1364,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     const auto& q35_split = q35_trunk_split();
     if (env_flag("FNX_Q35_QKVZ_Q8K") && !env_flag("FNX_Q35_REC_Q8K"))
         throw std::runtime_error("35b: Q8_K QKVZ requires the complete recurrent Q8_K diagnostic");
+    if (env_flag("FNX_Q35_QKVZ_CPU_ORDER") && !env_flag("FNX_Q35_QKVZ_Q8K"))
+        throw std::runtime_error("35b: CPU-order QKVZ requires the Q8_K QKVZ diagnostic");
     if (env_flag("FNX_Q35_HC_BF16") &&
         (!env_flag("FNX_Q35_QKVZ_Q8K") || env_flag("FNX_Q35_PF_HC_VOLTA")))
         throw std::runtime_error("35b: BF16 HC needs the Q8_K QKVZ diagnostic and no Volta HC override");

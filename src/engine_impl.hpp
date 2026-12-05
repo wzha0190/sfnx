@@ -40,6 +40,7 @@ struct CardBuf {
     float* q35_rec_out = nullptr;
     void* q35_rec_q8k = nullptr;
     bool q35_qkvz_q8k = false;
+    bool q35_qkvz_cpu_order = false;
     bool q35_mmq_trunk = false;
     void* ff_xq = nullptr;          // padded activation, reused by the shared expert after the routed ones
 #endif

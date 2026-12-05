@@ -38,7 +38,10 @@ void quantize_q8_1(const float* x, void* q, int n, int rows, void* st);
 constexpr int Q35_MMQ_GROUP_BYTES = 40;
 constexpr int Q35_Q8K_BLOCK_BYTES = 292;
 void q35_recurrent_q8k(const DW&, const float* x, int live, void* packed, float* out, int rows, void* st);
-void q35_qkvz_q8k(const DW&, const float* x, void* packed, float* out, int rows, void* st);
+void q35_qkvz_q8k(const DW&, const float* x, void* packed, float* out, int rows, void* st,
+                  int logical_rows = 0, int row_offset = 0);
+void q35_project_cpu_order(const DW&, const void* packed, float* out, int rows, int logical_rows, int row_offset,
+                           void* st);
 size_t q35_hc_bf16_floats(int rows);
 void q35_ab_bf16(const float* weights, const float* x, float* out, int output, int rows, void* st);
 void q35_hc_bf16(float* residual, const float* branch, const float* prev_inj, const float* norm,

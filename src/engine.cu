@@ -179,6 +179,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ssm_xq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(w.ssm_pack_cols));
         if (w.q35_rec_q8k) {
             b->q35_qkvz_q8k = w.q35_qkvz_q8k;
+            b->q35_qkvz_cpu_order = w.q35_qkvz_cpu_order;
             b->q35_rec_out = dalloc<float>((size_t) MAXT * w.nv() * HS);
             const int cols = w.q35_qkvz_q8k ? N : w.nv() * HS;
             b->q35_rec_q8k = dalloc<uint8_t>((size_t) MAXT * (cols / 256) * Q35_Q8K_BLOCK_BYTES);
@@ -952,7 +953,8 @@ static const void* ssm_out_xq(CardBuf& b, const CardW& w, int T) {
 
 #if FNX_35B
 void Engine::q35_gdn_input(int T, CardBuf& b, const LayerW& L) {
-    if (b.q35_qkvz_q8k) q35_qkvz_q8k(L.qkvz, b.mixed, b.q35_rec_q8k, b.qkvz, T, b.st);
+    if (b.q35_qkvz_q8k)
+        q35_qkvz_q8k(L.qkvz, b.mixed, b.q35_rec_q8k, b.qkvz, T, b.st, b.q35_qkvz_cpu_order ? 1 : 0);
     else if (b.q35_mmq) q35_mmq_project(L.qkvz, b.mixed, N, nullptr, b.q35_mmq, b.qkvz, T, b.st);
     else dense(L.qkvz, b.xq, b.qkvz, b, T);
 }

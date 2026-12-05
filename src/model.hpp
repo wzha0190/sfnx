@@ -179,6 +179,7 @@ struct CardW {
     int ssm_pack_cols = 0;             // padded down-projection input, not the live GDN result width
     bool q35_rec_q8k = false;
     bool q35_qkvz_q8k = false;
+    bool q35_qkvz_cpu_order = false;
 #endif
     int nv() const { return (int) vheads.size(); }
     int conv_ch() const { return (2 * nk + nv()) * HS; }

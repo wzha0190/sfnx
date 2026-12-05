@@ -143,7 +143,13 @@ KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
 # the 27B's Engine (engine.hpp's interface) is its own: s27_engine.cu and its prompt path; everything else links shared
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,)
 ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o
+ifeq ($(FNX_35B),1)
+ENG_OBJ += build/q35_cpu_order.o
+endif
 PIC := -Xcompiler -fPIC
+build/q35_cpu_order.o: src/q35_cpu_order.cu $(STAMPS)
+	@mkdir -p build
+	$(NVCC) $(filter-out --use_fast_math,$(NVFLAGS)) -fmad=false $(PIC) -MD -MF build/q35_cpu_order.d -c -o $@ $<
 build/kernels_p%.o: src/kernels.cu $(STAMPS)
 	@mkdir -p build
 	$(NVCC) $(NVFLAGS) $(PIC) -DFNX_KPART=$* -MD -MF build/kernels_p$*.d -c -o $@ $<

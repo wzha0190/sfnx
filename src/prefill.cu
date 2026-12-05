@@ -1287,7 +1287,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
 #if FNX_35B
                     // Pinned Volta uses int8 MMQ for dense batches below
                     // 64 rows, while long chunks use the FP16 path.
-                    if (w.q35_qkvz_q8k) q35_qkvz_q8k(L.qkvz, p.mixed, p.q35_rec_q8k, p.qkvz, C, s);
+                    if (w.q35_qkvz_q8k)
+                        q35_qkvz_q8k(L.qkvz, p.mixed, p.q35_rec_q8k, p.qkvz, C, s, w.q35_qkvz_cpu_order ? C : 0);
                     else if (p.q35_mmq && C < 64) q35_mmq_project(L.qkvz, p.mixed, N, nullptr, p.q35_mmq, p.qkvz, C, s);
                     else pf_q35_xh(p, L.qkvz, C, p.qkvz, rs_qkvz, s);
 #else

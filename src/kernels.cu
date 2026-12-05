@@ -1070,7 +1070,8 @@ void q35_recurrent_q8k(const DW& w, const float* x, int live, void* packed, floa
     ck_launch("35b recurrent Q4_K x Q8_K");
 }
 
-void q35_qkvz_q8k(const DW& w, const float* x, void* packed, float* out, int rows, void* st) {
+void q35_qkvz_q8k(const DW& w, const float* x, void* packed, float* out, int rows, void* st,
+                  int logical_rows, int row_offset) {
     const bool q4 = w.type == T_Q4_K;
     constexpr int blocks = N / 256;
     if (!x || !packed || !out || !w.p || (!q4 && w.type != T_Q6_K) || w.n_in != N ||
@@ -1083,6 +1084,10 @@ void q35_qkvz_q8k(const DW& w, const float* x, void* packed, float* out, int row
     const dim3 grid((w.n_out + 7) / 8, rows);
     k_q35_q8k_pack<<<rows * blocks, 256, 0, s>>>(x, q);
     ck_launch("35b QKVZ Q8_K pack");
+    if (logical_rows) {
+        q35_project_cpu_order(w, q, out, rows, logical_rows, row_offset, st);
+        return;
+    }
     if (q4) k_q35_qkx_q8k<true><<<grid, 256, 0, s>>>(weights, q, out, blocks, w.n_out);
     else k_q35_qkx_q8k<false><<<grid, 256, 0, s>>>(weights, q, out, blocks, w.n_out);
     ck_launch("35b QKVZ K-block x Q8_K");
