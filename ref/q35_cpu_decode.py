@@ -16,12 +16,13 @@ from refio import records, tokens
 
 
 class Decode:
-    def __init__(self, model, library, exact_library=None, attention_only=False):
+    def __init__(self, model, library, exact_library=None, attention_only=False, independent_q6=False):
         self.reader = GGUFReader(model)
         self.t = {t.name: t for t in self.reader.tensors}
         exact = exact_library is not None and not attention_only
         ops = exact_library if exact else library
-        self.hc, self.ffn = CpuHc(ops, exact=exact), CpuFfn(ops, repack=True, exact=exact)
+        self.hc = CpuHc(ops, exact=exact)
+        self.ffn = CpuFfn(ops, repack=True, exact=exact, independent_q6=independent_q6)
         self.gdn, self.ple = CpuGdn(ops), CpuPle(ops)
         self.dot = CpuGraph(ops, repack=True)
         self.attn = ExactAttention(exact_library) if exact_library else CpuAttention(library)
@@ -231,10 +232,17 @@ if __name__ == "__main__":
     p.add_argument("--exact-library", type=Path)
     p.add_argument("--attention-only", action="store_true",
                    help="use the replica only for attention and sparse selection")
+    p.add_argument("--independent-q6", action="store_true",
+                   help="diagnostic: select routed Q6_K order by prompt width alone")
     a = p.parse_args()
     if a.attention_only and not a.exact_library:
         p.error("--attention-only requires --exact-library")
-    e = Decode(a.model, a.library, a.exact_library, a.attention_only)
+    if a.independent_q6 and (not a.exact_library or a.attention_only):
+        p.error("--independent-q6 requires all CPU-order replicas")
+    e = Decode(a.model, a.library, a.exact_library, a.attention_only, a.independent_q6)
     r = compare(e, a.gate, a.fixture, a.width, a.limit, a.tap, a.matched_control)
     with a.out.open("x") as f:
-        json.dump({"width": a.width, "prompt": a.fixture.stem, "rows": r}, f, indent=2, allow_nan=False)
+        report = {"width": a.width, "prompt": a.fixture.stem, "rows": r}
+        if a.independent_q6:
+            report["routed_q6"] = "logical-width-only"
+        json.dump(report, f, indent=2, allow_nan=False)

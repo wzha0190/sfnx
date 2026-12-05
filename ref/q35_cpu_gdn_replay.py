@@ -89,9 +89,14 @@ class CpuFfn:
     names = ("gate_inp", "gate_exps", "up_exps", "down_exps",
              "gate_shexp", "up_shexp", "down_shexp", "gate_inp_shexp")
 
-    def __init__(self, library, repack=False, exact=False):
+    def __init__(self, library, repack=False, exact=False, independent_q6=False):
         self.lib = ct.CDLL(str(library))
-        self.fn = self.lib.q35_ffn_exact if exact else self.lib.q35_cpu_ffn
+        if independent_q6 and not exact:
+            raise ValueError("independent Q6_K dispatch needs the scalar FFN replica")
+        if independent_q6:
+            self.fn = self.lib.q35_ffn_independent_q6
+        else:
+            self.fn = self.lib.q35_ffn_exact if exact else self.lib.q35_cpu_ffn
         self.fn.argtypes = (ct.c_int, ct.c_void_p, ct.POINTER(ct.c_void_p),
                             ct.POINTER(ct.c_int), ct.c_void_p, ct.c_void_p)
         if exact and not repack:

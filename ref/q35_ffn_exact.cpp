@@ -142,8 +142,8 @@ extern "C" int q35_cpu_project(int cols, int outputs, int rows, int type, const 
     return 0;
 }
 
-extern "C" int q35_ffn_exact(int rows, const float* x, const void* const* weights, const int* types,
-                             float* routed, float* shared) {
+static int ffn_exact(int rows, const float* x, const void* const* weights, const int* types,
+                     float* routed, float* shared, bool independent_q6) {
     if (rows < 1 || rows > 512) return -1;
     const float* router = (const float*) weights[0];
     std::vector<float> probs(E);
@@ -187,10 +187,13 @@ extern "C" int q35_ffn_exact(int rows, const float* x, const void* const* weight
             const int e = selected[t * K + k];
             const size_t gu_bytes = (size_t) F * (N / 256) * (types[1] == 12 ? 144 : 210);
             const size_t dn_bytes = (size_t) N * (F / 256) * (types[3] == 12 ? 144 : 210);
-            qmm(types[1], (const uint8_t*) weights[1] + e * gu_bytes, F, N, xr, 1, g, false, counts[e] >= 8);
-            qmm(types[2], (const uint8_t*) weights[2] + e * gu_bytes, F, N, xr, 1, u, false, counts[e] >= 8);
+            // Offline approximation for a stream that does not know future
+            // routes: at 256 rows there are 8 picks per expert on average.
+            const bool tiled = independent_q6 ? rows >= E : counts[e] >= 8;
+            qmm(types[1], (const uint8_t*) weights[1] + e * gu_bytes, F, N, xr, 1, g, false, tiled);
+            qmm(types[2], (const uint8_t*) weights[2] + e * gu_bytes, F, N, xr, 1, u, false, tiled);
             for (int i = 0; i < F; ++i) act[i] = v_silu(g[i]) * u[i];
-            qmm(types[3], (const uint8_t*) weights[3] + e * dn_bytes, N, F, act, 1, down, false, counts[e] >= 8);
+            qmm(types[3], (const uint8_t*) weights[3] + e * dn_bytes, N, F, act, 1, down, false, tiled);
             const float wgt = selected_weights[t * K + k];
             for (int i = 0; i < N; ++i) {
                 const float v = down[i] * wgt;
@@ -211,4 +214,14 @@ extern "C" int q35_ffn_exact(int rows, const float* x, const void* const* weight
         for (int i = 0; i < N; ++i) shared[(size_t) t * N + i] = so[(size_t) t * N + i] * sgm;
     }
     return 0;
+}
+
+extern "C" int q35_ffn_exact(int rows, const float* x, const void* const* weights, const int* types,
+                             float* routed, float* shared) {
+    return ffn_exact(rows, x, weights, types, routed, shared, false);
+}
+
+extern "C" int q35_ffn_independent_q6(int rows, const float* x, const void* const* weights, const int* types,
+                                      float* routed, float* shared) {
+    return ffn_exact(rows, x, weights, types, routed, shared, true);
 }
