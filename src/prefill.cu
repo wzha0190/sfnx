@@ -341,6 +341,8 @@ struct Engine::Pf {
     void* ff_xq;                      // padded SwiGLU rows in original K-block coordinates
     void* q35_mmq = nullptr;
     void* q35_rec_q8k = nullptr;
+    float* q35_attn_scores = nullptr;
+    uint8_t* q35_attn_mask = nullptr;
 #endif
     uint16_t* h16;                    // the experts' swiglu rows as f16, for the tensor-core down product
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
@@ -812,6 +814,12 @@ void Engine::prefill_alloc() {
         p->cnt = palloc<int>(NEXP);
         p->jbase = palloc<int>(NEXP);
         p->njobs = palloc<int>(2);
+#if FNX_35B
+        if (b.q35_angles) {
+            p->q35_attn_scores = palloc<float>(size_t(pf_c_) * q35_score_stride(max_ctx_));
+            p->q35_attn_mask = palloc<uint8_t>(size_t(pf_c_) * max_ctx_);
+        }
+#endif
         p->jobs_gu = palloc<BigJob>(pf_jobs_);
         p->jobs_dn = palloc<BigJob>(pf_jobs_);
         p->ple_emb = palloc<float>((size_t) pf_c_ * N);
@@ -1316,8 +1324,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (w.q35_rec_from) {
                         for (int g = 0; g < ng; ++g) {
                             const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
-                            q35_gdn_collect(rows, C, r0, b, w, L, p.y32 + size_t(r0) * nv * HS,
-                                            p.bo_a + size_t(r0) * N, (const unsigned*) (p.ctl + 3 + 2 * g));
+                            q35_mixer_collect(rows, C, r0, b, w, L, p.y32 + size_t(r0) * nv * HS,
+                                              p.bo_a + size_t(r0) * N, (const unsigned*) (p.ctl + 3 + 2 * g));
                         }
                     } else if (p.q35_rec_q8k) {
                         q35_recurrent_q8k(L.ssm_out, p.y32, nv * HS, p.q35_rec_q8k, p.bo_a, C, s);
@@ -1334,6 +1342,20 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s);
 #endif
                 } else {
+#if FNX_35B
+                    if (b.q35_angles) {
+                        q35_attn_project_cpu_order(L, p.mixed, p.q35_rec_q8k, p.yidx, p.qg, p.k, p.v, C, C, s);
+                        q35_attention_cpu_order(L, p.yidx, p.qg, p.k, p.v, b.qsa_ring[l], b.qsa_pooled[l],
+                                                b.kc[l], b.vc[l], b.pg, p.ctl, eps, rope_of(b.mrope), b.q35_angles,
+                                                w.q0, w.nq, C, C, max_ctx_, p.q35_attn_scores, p.q35_attn_mask, p.att, s);
+                        for (int g = 0; g < ng; ++g) {
+                            const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
+                            q35_mixer_collect(rows, C, r0, b, w, L, p.att + size_t(r0) * w.nq * HD,
+                                              p.bo_a + size_t(r0) * N, (const unsigned*) (p.ctl + 3 + 2 * g));
+                        }
+                        return;
+                    }
+#endif
                     finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
 #if FNX_35B
@@ -1411,7 +1433,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             each([&](int c, CardBuf& b, const CardW&, Pf& p) {
                 if (p.ring_sm) ring_sum(p.ring, p.bo_a, C, (const unsigned*) (p.ctl + 1), 2 * l, b.st);
                 else if (p.overlap) {
-                    if (!is_attn(l) || p.attn_dec) ring_async(c, b, p, p.bo_a, nullptr, j, p.ev_ra[j], C);   // else finish_att's
+                    bool local_attention = p.attn_dec;
+#if FNX_35B
+                    local_attention = local_attention || b.q35_angles;
+#endif
+                    if (!is_attn(l) || local_attention) ring_async(c, b, p, p.bo_a, nullptr, j, p.ev_ra[j], C);   // else finish_att's
                 } else pf_ring(p, c, p.bo_a, C, nullptr, b.ring.err, b.st);
             });
         }

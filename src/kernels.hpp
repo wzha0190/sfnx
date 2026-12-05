@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "env.hpp"
 #include "model.hpp"
 #include "rope.hpp"  // Rope, rope_pos, rope_unit_freq
 
@@ -43,7 +44,7 @@ void q35_qkvz_q8k(const DW&, const float* x, void* packed, float* out, int rows,
 void q35_project_cpu_order(const DW&, const void* packed, float* out, int rows, int logical_rows, int row_offset,
                            void* st);
 void q35_pack_cpu_order(const float* input, void* packed, int cols, int rows, void* st);
-void q35_recurrent_halves(const float* input, float* halves, const int* from, int local, int rows, void* st);
+void q35_activation_halves(const float* input, float* halves, const int* from, int local, int first, int rows, void* st);
 void q35_pack_recurrent_halves(const float* halves, void* packed, int rows, void* st);
 void q35_expand_projection(const float* partial, float* output, int col0, int cols, int rows, void* st);
 void q35_route_cpu_order(const float* w, const float* x, float* logits, int* ids, float* top_weights,
@@ -201,7 +202,13 @@ static_assert(KVP_BLOCKS % NCARD == 0, "a page holds whole rounds of the cards")
 constexpr float RING_MAX = 65504.0f;   // fp16's largest finite value: past it a sum between cards is out of range
 constexpr int KV8_GROUP = 32;
 bool kv_q8();
-__host__ __device__ inline int kvp_rows(int) { return KVP_BLOCKS / NCARD * 4; }
+inline int kvp_rows(int) {
+#if FNX_35B
+    static const bool local = env_flag("FNX_Q35_ATTN_CPU_ORDER");
+    if (local) return KVP_POS;
+#endif
+    return KVP_BLOCKS / NCARD * 4;
+}
 // halves of one layer's K (or V) rows in a page, with their scales when int8
 inline size_t kvp_rows_halves(int card, bool q8) {
     return q8 ? (size_t) kvp_rows(card) * NKVH * HD / 2 + (size_t) kvp_rows(card) * NKVH * HD / KV8_GROUP
@@ -217,6 +224,16 @@ struct KvPages {
     int rows = 0;              // local rows per page (kvp_rows of the card)
     int q8 = 0;                // the rows are int8 (kv_q8)
 };
+
+#if FNX_35B
+inline int q35_score_stride(int ctx) { return (ctx / q35::idx_pool + 64) / 64 * 64; }
+void q35_rope_table(float* angles, int positions, float base);
+void q35_index_project(const LayerW&, const float* mixed, float* index, int rows, int logical_rows, void* st);
+void q35_attention_cpu_order(const LayerW&, float* index, float* qg, const float* k, const float* v,
+                             uint16_t* ring, uint16_t* pooled, uint16_t* kc, uint16_t* vc, const KvPages& pg,
+                             const int* ctl, float eps, Rope rope, const float* angles, int first_head, int heads,
+                             int rows, int logical_rows, int ctx, float* scores, uint8_t* mask, float* out, void* st);
+#endif
 #ifdef __CUDACC__
 __device__ __forceinline__ size_t kvp_row(const KvPages& g, int r) {
     return (size_t) g.pt[r / g.rows] * g.page + (size_t) (r % g.rows) * NKVH * HD;

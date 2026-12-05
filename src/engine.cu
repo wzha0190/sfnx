@@ -122,6 +122,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         throw std::runtime_error("FNX_PF_ROWS: a multiple of " + std::to_string(MAXT) + " from " + std::to_string(MAXT) + " to 8192, got " +
                                  std::to_string(pf_rows));
     pf_c_ = (int) pf_rows;
+#if FNX_35B
+    std::vector<float> cpu_angles;
+    if (env_flag("FNX_Q35_ATTN_CPU_ORDER")) {
+        if (kv_q8() || rope_.scaled || pf_c_ > 512)
+            throw std::runtime_error("35b: CPU-order attention requires F16 KV, unscaled RoPE and prompt chunks <=512");
+        cpu_angles.resize(size_t(max_ctx) * NROT);
+        q35_rope_table(cpu_angles.data(), max_ctx, rope_.base);
+    }
+#endif
     hc1_rows();   // FNX_HC1 checked now, not at the first hc read (inside a graph capture)
     pf_jobs_ = pf_c_ * TOPK / PF_JOB + NEXP;   // jobs of up to PF_JOB pairs per expert, at most
     set_prompt_rows(pf_c_);
@@ -177,6 +186,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->xq = dalloc<uint8_t>((size_t) P * q8_1_bytes(N));
 #if FNX_35B
         b->ssm_xq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(w.ssm_pack_cols));
+        if (!cpu_angles.empty()) {
+            b->q35_angles = dalloc<float>(cpu_angles.size());
+            ck(cudaMemcpy(b->q35_angles, cpu_angles.data(), cpu_angles.size() * sizeof(float), cudaMemcpyHostToDevice),
+               "CPU-order rotary table");
+            b->q35_attn_mask = dalloc<uint8_t>(size_t(MAXT) * max_ctx);
+        }
         if (w.q35_rec_q8k) {
             b->q35_qkvz_q8k = w.q35_qkvz_q8k;
             b->q35_qkvz_cpu_order = w.q35_qkvz_cpu_order;
@@ -277,7 +292,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qsa_pooled.assign(NL, nullptr);
         b->qsa_y = dalloc<float>((size_t) MAXT * qsa_rows());
         b->qsa_q = dalloc<float>((size_t) MAXT * 512);
-        b->qsa_scores = dalloc<float>((size_t) MAXT * (max_ctx / 4));
+        int score_stride = max_ctx / 4;
+#if FNX_35B
+        if (b->q35_angles) score_stride = q35_score_stride(max_ctx);
+#endif
+        b->qsa_scores = dalloc<float>((size_t) MAXT * score_stride);
         b->qsa_cells = dalloc<int>((size_t) MAXT * qsa_maxsel());
         b->qsa_ncells = dalloc<int>(MAXT);
         const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
@@ -973,23 +992,35 @@ void Engine::q35_gdn_input(int T, CardBuf& b, const LayerW& L) {
 }
 
 void Engine::q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L) {
-    if (w.q35_rec_from) q35_gdn_collect(T, 1, 0, b, w, L, b.q35_rec_out, b.bo_a, (const unsigned*) (b.ctl + 1));
+    if (w.q35_rec_from) q35_mixer_collect(T, 1, 0, b, w, L, b.q35_rec_out, b.bo_a, (const unsigned*) (b.ctl + 1));
     else if (b.q35_rec_q8k) q35_recurrent_q8k(L.ssm_out, b.q35_rec_out, w.nv() * HS, b.q35_rec_q8k, b.bo_a, T, b.st);
     else if (b.q35_mmq) q35_mmq_project(L.ssm_out, b.q35_rec_out, w.nv() * HS, w.ssm_pack32, b.q35_mmq, b.bo_a, T, b.st);
     else dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
 }
 
-void Engine::q35_gdn_collect(int rows, int logical_rows, int row_offset, CardBuf& b, const CardW& w, const LayerW& L,
-                             const float* input, float* output, const unsigned* tag) {
-    // The recurrent heads stay sharded. Gather activations before taking
+void Engine::q35_mixer_collect(int rows, int logical_rows, int row_offset, CardBuf& b, const CardW& w, const LayerW& L,
+                               const float* input, float* output, const unsigned* tag) {
+    // The mixer heads stay sharded. Gather activations before taking
     // complete GGUF dots so the floats are accumulated in original K-block order.
-    const int call = 2 * NL + 2 * int(&L - w.L.data());
-    q35_recurrent_halves(input, b.q35_rec_halves, w.q35_rec_from, w.nv() * HS, rows, b.st);
+    const int layer = int(&L - w.L.data()), call = 2 * NL + 2 * layer;
+    const bool attention = is_attn(layer);
+    const DW& projection = attention ? L.wo : L.ssm_out;
+    q35_activation_halves(input, b.q35_rec_halves, attention ? nullptr : w.q35_rec_from,
+                          attention ? w.nq * HD : w.nv() * HS, w.q0 * HD, rows, b.st);
     ring_sum(b.ring, b.q35_rec_halves, rows, tag, call, b.st);
     ring_sum(b.ring, b.q35_rec_halves + size_t(rows) * N, rows, tag, call + 1, b.st);
     q35_pack_recurrent_halves(b.q35_rec_halves, b.q35_rec_q8k, rows, b.st);
-    q35_project_cpu_order(L.ssm_out, b.q35_rec_q8k, b.q35_rec_stripe, rows, logical_rows, row_offset, b.st);
-    q35_expand_projection(b.q35_rec_stripe, output, w.q35_rec_row0, L.ssm_out.n_out, rows, b.st);
+    q35_project_cpu_order(projection, b.q35_rec_q8k, b.q35_rec_stripe, rows, logical_rows, row_offset, b.st);
+    q35_expand_projection(b.q35_rec_stripe, output, w.q35_rec_row0, projection.n_out, rows, b.st);
+}
+
+void Engine::q35_attn_project_cpu_order(const LayerW& L, const float* mixed, void* packed, float* index,
+                                        float* qg, float* k, float* v, int rows, int logical_rows, void* st) {
+    q35_pack_cpu_order(mixed, packed, N, rows, st);
+    q35_project_cpu_order(L.wq, packed, qg, rows, logical_rows, 0, st);
+    q35_project_cpu_order(L.wk, packed, k, rows, logical_rows, 0, st);
+    q35_project_cpu_order(L.wv, packed, v, rows, logical_rows, 0, st);
+    q35_index_project(L, mixed, index, rows, logical_rows, st);
 }
 
 void Engine::q35_ffn_collect(int rows, int logical_rows, int row_offset, CardBuf& b, const CardW& w, const LayerW& L,
@@ -1057,6 +1088,16 @@ void Engine::attn_project(int T, CardBuf& b, const LayerW& L, bool fuse) {
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                        uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
+#if FNX_35B
+    if (b.q35_angles && L.wo.n_out < N) {
+        q35_attn_project_cpu_order(L, b.mixed, b.q35_rec_q8k, b.qsa_y, b.qg, b.k, b.v, T, 1, b.st);
+        q35_attention_cpu_order(L, b.qsa_y, b.qg, b.k, b.v, qsa_ring, qsa_pooled, kc, vc, b.pg,
+                                ctl, m_.eps, rope_of(b.mrope), b.q35_angles, w.q0, w.nq, T, 1, max_ctx_,
+                                b.qsa_scores, b.q35_attn_mask, b.att, b.st);
+        q35_mixer_collect(T, 1, 0, b, w, L, b.att, b.bo_a, (const unsigned*) (ctl + 1));
+        return;
+    }
+#endif
     // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
     if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
     qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
@@ -1318,6 +1359,26 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
 #endif
             } else {
+#if FNX_35B
+                if (b.q35_angles) {
+                    q35_attn_project_cpu_order(L, b.mixed, b.q35_rec_q8k, b.qsa_y, b.qg, b.k, b.v, T, 1, b.st);
+                    for (int r = 0; r < T; ++r) {
+                        const LaneDev& LD = b.lanes[(size_t) lanes[r]];
+                        KvPages pg = b.pg;
+                        pg.pt = LD.pt;
+                        q35_attention_cpu_order(
+                            L, b.qsa_y + size_t(r) * qsa_rows(), b.qg + size_t(r) * w.nq * 2 * HD,
+                            b.k + size_t(r) * NKVH * HD, b.v + size_t(r) * NKVH * HD, LD.ring[l],
+                            b.qsa_pooled[l], b.kc[l], b.vc[l], pg, LD.ctl, eps, rope_of(LD.mrope), b.q35_angles,
+                            w.q0, w.nq, 1, 1, max_ctx_, b.qsa_scores, b.q35_attn_mask,
+                            b.att + size_t(r) * w.nq * HD, b.st);
+                    }
+                    const auto* tag = (const unsigned*) (b.ctl + 1);
+                    q35_mixer_collect(T, 1, 0, b, w, L, b.att, b.bo_a, tag);
+                    ring_sum(b.ring, b.bo_a, T, tag, call, b.st);
+                    return;
+                }
+#endif
                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
                 attn_project(T, b, L, batch_fused_projections());
@@ -1427,6 +1488,26 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
 #endif
             } else {
+#if FNX_35B
+                if (b.q35_angles) {
+                    q35_attn_project_cpu_order(L, b.mixed, b.q35_rec_q8k, b.qsa_y, b.qg, b.k, b.v, T, 1, b.st);
+                    for (int i = 0; i < nl; ++i) {
+                        const LaneDev& LD = b.lanes[(size_t) lanes[i]];
+                        KvPages pg = b.pg;
+                        pg.pt = LD.pt;
+                        const size_t r = (size_t) sg.r0[(size_t) i];
+                        q35_attention_cpu_order(
+                            L, b.qsa_y + r * qsa_rows(), b.qg + r * w.nq * 2 * HD, b.k + r * NKVH * HD,
+                            b.v + r * NKVH * HD, LD.ring[l], b.qsa_pooled[l], b.kc[l], b.vc[l], pg,
+                            LD.ctl, eps, rope_of(LD.mrope), b.q35_angles, w.q0, w.nq, counts[(size_t) i], 1,
+                            max_ctx_, b.qsa_scores, b.q35_attn_mask, b.att + r * w.nq * HD, b.st);
+                    }
+                    const auto* tag = (const unsigned*) (b.ctl + 1);
+                    q35_mixer_collect(T, 1, 0, b, w, L, b.att, b.bo_a, tag);
+                    ring_sum(b.ring, b.bo_a, T, tag, call, b.st);
+                    return;
+                }
+#endif
                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
                 attn_project(T, b, L, batch_fused_projections());

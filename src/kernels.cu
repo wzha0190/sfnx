@@ -1008,18 +1008,19 @@ void q35_pack_cpu_order(const float* input, void* packed, int cols, int rows, vo
     ck_launch("35b: CPU-order Q8_K pack");
 }
 
-__global__ void k_q35_recurrent_halves(const float* input, float* halves, const int* from, int local, int rows) {
+__global__ void k_q35_activation_halves(const float* input, float* halves, const int* from,
+                                       int local, int first, int rows) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (i >= 2 * N) return;
-    const int col = from[i];
+    const int col = from ? from[i] : i - first;
     const size_t dest = (size_t(i / N) * rows + row) * N + i % N;
-    halves[dest] = col < 0 ? 0.f : input[size_t(row) * local + col];
+    halves[dest] = col < 0 || col >= local ? 0.f : input[size_t(row) * local + col];
 }
 
-void q35_recurrent_halves(const float* input, float* halves, const int* from, int local, int rows, void* st) {
-    k_q35_recurrent_halves<<<dim3(2 * N / 256, rows), 256, 0, static_cast<cudaStream_t>(st)>>>(
-        input, halves, from, local, rows);
-    ck_launch("35b: CPU-order recurrent gather");
+void q35_activation_halves(const float* input, float* halves, const int* from, int local, int first, int rows, void* st) {
+    k_q35_activation_halves<<<dim3(2 * N / 256, rows), 256, 0, static_cast<cudaStream_t>(st)>>>(
+        input, halves, from, local, first, rows);
+    ck_launch("35b: CPU-order activation gather");
 }
 
 void q35_pack_recurrent_halves(const float* halves, void* packed, int rows, void* st) {

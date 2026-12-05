@@ -78,17 +78,11 @@ __device__ inline float cpu_attention_vec_exp(float x) {
     return __fmul_rn(__fmaf_rn(scale, j, scale), __uint_as_float(0x01000000u));
 }
 
-static __global__ void run_cpu_attention(const float* query, const __half* key, const __half* value,
-                                          const float* qg, int rows, int kv_rows, int padded,
-                                          int threads, float scale, const uint8_t* mask, float* out) {
-    const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
-    const int kvh = h / (attn_heads / attn_kv_heads);
-    const int last = kv_rows - rows + r;
-    const size_t qi = (size_t(r) * attn_heads + h) * attn_dim;
-    const float* q = query + qi;
-    const uint8_t* visible = mask ? mask + size_t(r) * kv_rows : nullptr;
-    auto key_at = [&](int j) { return key + (size_t(j) * attn_kv_heads + kvh) * attn_dim; };
-    auto value_at = [&](int j) { return value + (size_t(j) * attn_kv_heads + kvh) * attn_dim; };
+template <typename Reader>
+__device__ float cpu_attention(const float* q, const float* gate, const Reader& kv, int logical_rows,
+                               int last, int kv_rows, int padded, int threads, float scale,
+                               const uint8_t* visible) {
+    const int d = threadIdx.x;
     __shared__ float S, M, ms, vs, scores[attn_tile], merge_old, merge_new;
     float output = 0.f;
     if (d == 0) {
@@ -96,13 +90,13 @@ static __global__ void run_cpu_attention(const float* query, const __half* key, 
         M = -INFINITY;
     }
     __syncthreads();
-    if (rows >= attn_tile) {
+    if (logical_rows >= attn_tile) {
         for (int ic = 0; ic <= last; ic += attn_tile) {
             if (d < attn_tile) {
                 const int j = ic + d;
                 float dot = -INFINITY;
                 if (j <= last && (!visible || visible[j])) {
-                    const __half* k = key_at(j);
+                    const __half* k = kv.key_at(j);
                     dot = 0.f;
                     for (int i = 0; i < attn_dim; ++i) dot = __fmaf_rn(__half2float(k[i]), q[i], dot);
                     dot = __fadd_rn(__fmul_rn(dot, scale), 0.f);
@@ -138,11 +132,11 @@ static __global__ void run_cpu_attention(const float* query, const __half* key, 
                 S = float(double(S) + sum);
             }
             for (int j = 0; j < attn_tile; ++j)
-                output = __fmaf_rn(ic + j < kv_rows ? __half2float(value_at(ic + j)[d]) : 0.f, scores[j], output);
+                output = __fmaf_rn(ic + j < kv_rows ? __half2float(kv.value_at(ic + j)[d]) : 0.f, scores[j], output);
             __syncthreads();
         }
     } else {
-        const bool split = rows == 1 && padded >= 512;
+        const bool split = logical_rows == 1 && padded >= 512;
         const int chunk = split ? (padded + threads - 1) / threads : padded;
         float total_s = 0.f, total_m = -INFINITY;
         for (int c = 0; c <= last; c += chunk) {
@@ -155,7 +149,7 @@ static __global__ void run_cpu_attention(const float* query, const __half* key, 
             for (int j = c; j < c + chunk && j <= last; ++j) {
                 if (visible && !visible[j]) continue;
                 if (d < 32) {
-                    const float dot = cpu_attention_dot(q, key_at(j), d);
+                    const float dot = cpu_attention_dot(q, kv.key_at(j), d);
                     if (d == 0) {
                         const float score = __fadd_rn(__fmul_rn(dot, scale), 0.f);
                         ms = vs = 1.f;
@@ -169,7 +163,7 @@ static __global__ void run_cpu_attention(const float* query, const __half* key, 
                     }
                 }
                 __syncthreads();
-                part = __fmaf_rn(__half2float(value_at(j)[d]), vs, __fmul_rn(part, ms));
+                part = __fmaf_rn(__half2float(kv.value_at(j)[d]), vs, __fmul_rn(part, ms));
                 __syncthreads();
             }
             if (split) {
@@ -191,8 +185,26 @@ static __global__ void run_cpu_attention(const float* query, const __half* key, 
         __syncthreads();
     }
     const float inv = S == 0.f ? 0.f : __fdiv_rn(1.f, S);
-    const float gate = __fdiv_rn(1.f, __fadd_rn(1.f, cpu_attention_exp(-qg[qi * 2 + attn_dim + d])));
-    out[qi + d] = __fmul_rn(__fmul_rn(output, inv), gate);
+    const float g = __fdiv_rn(1.f, __fadd_rn(1.f, cpu_attention_exp(-gate[d])));
+    return __fmul_rn(__fmul_rn(output, inv), g);
+}
+
+struct ContiguousCpuKV {
+    const __half* key;
+    const __half* value;
+    __device__ const __half* key_at(int row) const { return key + size_t(row) * attn_kv_heads * attn_dim; }
+    __device__ const __half* value_at(int row) const { return value + size_t(row) * attn_kv_heads * attn_dim; }
+};
+
+static __global__ void run_cpu_attention(const float* query, const __half* key, const __half* value,
+                                          const float* qg, int rows, int kv_rows, int padded,
+                                          int threads, float scale, const uint8_t* mask, float* out) {
+    const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    const int kvh = h / (attn_heads / attn_kv_heads);
+    const size_t qi = (size_t(r) * attn_heads + h) * attn_dim;
+    const ContiguousCpuKV kv{key + kvh * attn_dim, value + kvh * attn_dim};
+    out[qi + d] = cpu_attention(query + qi, qg + qi * 2 + attn_dim, kv, rows, kv_rows - rows + r,
+                                kv_rows, padded, threads, scale, mask ? mask + size_t(r) * kv_rows : nullptr);
 }
 
 }  // namespace fnx::q35

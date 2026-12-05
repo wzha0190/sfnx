@@ -345,8 +345,10 @@ private:
     void q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L);
     void q35_ple_project(int T, CardBuf& b, const CardW& w);
     void q35_head_project(int T, CardBuf& b, const CardW& w);
-    void q35_gdn_collect(int rows, int logical_rows, int row_offset, CardBuf& b, const CardW& w, const LayerW& L,
-                         const float* input, float* output, const unsigned* tag);
+    void q35_mixer_collect(int rows, int logical_rows, int row_offset, CardBuf& b, const CardW& w, const LayerW& L,
+                           const float* input, float* output, const unsigned* tag);
+    void q35_attn_project_cpu_order(const LayerW& L, const float* mixed, void* packed, float* index,
+                                    float* qg, float* k, float* v, int rows, int logical_rows, void* st);
     void q35_ffn_collect(int rows, int logical_rows, int row_offset, CardBuf& b, const CardW& w, const LayerW& L,
                          const float* mixed, const int* ids, const float* weights, const int* counts,
                          const float* logits, float* output, const unsigned* tag);

@@ -877,12 +877,15 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.dt_bias = up.put<float>(dt.data(), dt.size() * 4);
             w.ssm_norm = up.f32(L(l, "ssm_norm.weight"), HS);
         } else {
-            w.wq = up.dense(up.rows(L(l, "attn_q.weight"), qrows_all));
+            const bool strict_attention = env_flag("FNX_Q35_ATTN_CPU_ORDER");
+            w.wq = up.dense(up.rows(L(l, "attn_q.weight"), strict_attention ? qrows : qrows_all));
             w.wk = up.dense(up.rows(L(l, "attn_k.weight"), kvrows_all));
             w.wv = up.dense(up.rows(L(l, "attn_v.weight"), kvrows_all));
 #if FNX_35B
-            w.wo = up.q35_cols(L(l, "attn_output.weight"), q35::packed_columns(
-                    NQH * HD, HD, range(c.q0 * HD, (c.q0 + c.nq) * HD)));
+            const auto& wo = L(l, "attn_output.weight");
+            w.wo = strict_attention ? up.rows(wo, range(c.q35_rec_row0, rec_row1))
+                                   : up.q35_cols(wo, q35::packed_columns(
+                                         NQH * HD, HD, range(c.q0 * HD, (c.q0 + c.nq) * HD)));
 #else
             w.wo = up.dense(up.cols(L(l, "attn_output.weight"), woblocks));
 #endif
@@ -1408,6 +1411,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         throw std::runtime_error("35b: CPU-order recurrent output requires CPU-order GDN and an F32 ring");
     if (env_flag("FNX_Q35_FFN_CPU_ORDER") && !env_flag("FNX_Q35_REC_OUT_CPU_ORDER"))
         throw std::runtime_error("35b: CPU-order FFN requires CPU-order recurrent output");
+    if (env_flag("FNX_Q35_ATTN_CPU_ORDER") && !env_flag("FNX_Q35_REC_OUT_CPU_ORDER"))
+        throw std::runtime_error("35b: CPU-order attention requires CPU-order recurrent output");
     if (env_flag("FNX_Q35_REC_Q8K") &&
         (&q35_split != &q35::whole_k_blocks || env_flag("FNX_Q35_RECURRENT_MMQ") ||
          env_flag("FNX_Q35_TRUNK_MMQ") || env_flag("FNX_Q35_PREFILL_MMQ")))
