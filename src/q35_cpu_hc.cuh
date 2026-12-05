@@ -2,13 +2,12 @@
 #pragma once
 
 #include "q35_glibc_math.hpp"
+#include "q35_shape.hpp"
 
 #include <cuda_runtime.h>
 #include <cstdint>
 
 namespace fnx::q35 {
-
-constexpr int hc_width = 2048, hc_streams = 4, hc_size = hc_width * hc_streams, hc_rank = 256;
 
 __device__ inline float cpu_sigmoid(float x) {
     return __fdiv_rn(1.f, __fadd_rn(1.f, glibc::expf<true>(-x)));
@@ -61,27 +60,27 @@ __device__ inline float hc_write_scale(float raw_inject) {
 static __global__ void hc_scatter_cpu_order(float* residual, const float* branch, const float* raw_inject) {
     const int row = blockIdx.x, stream = blockIdx.y;
     __shared__ float scale;
-    if (threadIdx.x == 0) scale = hc_write_scale(raw_inject[row * hc_streams + stream]);
+    if (threadIdx.x == 0) scale = hc_write_scale(raw_inject[row * streams + stream]);
     __syncthreads();
-    float* dst = residual + size_t(row) * hc_size + stream * hc_width;
-    const float* src = branch + size_t(row) * hc_width;
-    for (int i = threadIdx.x; i < hc_width; i += blockDim.x)
+    float* dst = residual + size_t(row) * hc_width + stream * width;
+    const float* src = branch + size_t(row) * width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
         dst[i] = __fadd_rn(dst[i], __fmul_rn(scale, src[i]));
 }
 
 static __global__ void hc_norm_cpu_order(const float* residual, const float* gamma, float eps, float* out) {
     const int row = blockIdx.x, stream = blockIdx.y;
-    const size_t offset = size_t(row) * hc_size + stream * hc_width;
+    const size_t offset = size_t(row) * hc_width + stream * width;
     const float* src = residual + offset;
     __shared__ float scale;
     if (threadIdx.x == 0) {
         double sum = 0;
-        for (int i = 0; i < hc_width; ++i) sum += double(__fmul_rn(src[i], src[i]));
-        scale = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(float(sum / hc_width), eps)));
+        for (int i = 0; i < width; ++i) sum += double(__fmul_rn(src[i], src[i]));
+        scale = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(float(sum / width), eps)));
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < hc_width; i += blockDim.x)
-        out[offset + i] = __fmul_rn(__fmul_rn(src[i], scale), gamma[stream * hc_width + i]);
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
+        out[offset + i] = __fmul_rn(__fmul_rn(src[i], scale), gamma[stream * width + i]);
 }
 
 template <bool Tiny>
@@ -89,13 +88,13 @@ static __global__ void hc_down_cpu_order(const uint16_t* weight, const float* x,
                                          int outputs) {
     const int o = (blockIdx.x * blockDim.x + threadIdx.x) / 32, r = blockIdx.y;
     if (o >= outputs) return;
-    const float dot = bf16_cpu_dot<true, Tiny>(weight + size_t(o) * hc_size, x + size_t(r) * hc_size, hc_size);
+    const float dot = bf16_cpu_dot<true, Tiny>(weight + size_t(o) * hc_width, x + size_t(r) * hc_width, hc_width);
     if (threadIdx.x % 32 == 0) {
         if (o < hc_rank) {
             const float a = __fmul_rn(dot, 0.25f);
             lo[size_t(r) * hc_rank + o] = __fdiv_rn(a, __fadd_rn(1.f, cpu_vec_exp(__fsub_rn(0.f, a))));
         } else {
-            inject[r * hc_streams + o - hc_rank] = dot;  // the native residual stores unscaled inject
+            inject[r * streams + o - hc_rank] = dot;  // the native residual stores unscaled inject
         }
     }
 }
@@ -104,24 +103,24 @@ template <bool Tiny>
 static __global__ void hc_up_cpu_order(const uint16_t* weight, const float* x, const float* lo, float* mix,
                                        bool head) {
     const int o = (blockIdx.x * blockDim.x + threadIdx.x) / 32, r = blockIdx.y;
-    if (o >= hc_width) return;
+    if (o >= width) return;
     float sum = 0.f;
-    for (int s = 0; s < hc_streams; ++s) {
-        const int i = s * hc_width + o;
+    for (int s = 0; s < streams; ++s) {
+        const int i = s * width + o;
         const float dot = bf16_cpu_dot<true, Tiny>(weight + size_t(i) * hc_rank, lo + size_t(r) * hc_rank, hc_rank);
         if (threadIdx.x % 32 == 0) {
-            const float part = __fmul_rn(x[size_t(r) * hc_size + i], cpu_sigmoid(dot));
+            const float part = __fmul_rn(x[size_t(r) * hc_width + i], cpu_sigmoid(dot));
             sum = head && s == 0 ? part : __fadd_rn(sum, part);
         }
     }
-    if (threadIdx.x % 32 == 0) mix[size_t(r) * hc_width + o] = __fmul_rn(sum, 0.25f);
+    if (threadIdx.x % 32 == 0) mix[size_t(r) * width + o] = __fmul_rn(sum, 0.25f);
 }
 
 template <bool Tiny>
 static __global__ void ab_cpu_order(const float* weight, const float* x, float* output, int cols) {
     const int o = (blockIdx.x * blockDim.x + threadIdx.x) / 32, r = blockIdx.y;
     if (o >= cols) return;
-    const float dot = bf16_cpu_dot<false, Tiny>(weight + size_t(o) * hc_width, x + size_t(r) * hc_width, hc_width);
+    const float dot = bf16_cpu_dot<false, Tiny>(weight + size_t(o) * width, x + size_t(r) * width, width);
     if (threadIdx.x % 32 == 0) output[size_t(r) * cols + o] = dot;
 }
 

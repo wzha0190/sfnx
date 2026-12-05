@@ -319,24 +319,24 @@ static int check_hc(const Fixture& f) {
     auto* db = up<float>(branch, n * sizeof(float));
     const float* inject = f.get<float>("hc_inject", n);
     auto* di = up<float>(inject, n * sizeof(float));
-    q35::hc_scatter_cpu_order<<<dim3(4, q35::hc_streams), 256>>>(stream, db, di);
+    q35::hc_scatter_cpu_order<<<dim3(4, q35::streams), 256>>>(stream, db, di);
     const float* scatter_want = f.get<float>("hc_scattered", n);
     int fail = compare("HC scatter", stream, scatter_want, n);
     float *lo, *mixed;
     CK(cudaMalloc(&lo, 4 * q35::hc_rank * sizeof(float)));
-    CK(cudaMalloc(&mixed, 4 * q35::hc_width * sizeof(float)));
+    CK(cudaMalloc(&mixed, 4 * q35::width * sizeof(float)));
     for (const std::string label : {"vec", "tiny", "head"}) {
         const std::string p = "hc_" + label + "_";
         const bool head = label == "head", tiny = label == "tiny";
-        const int rows = tiny ? 4 : 1, outputs = q35::hc_rank + (head ? 0 : q35::hc_streams);
+        const int rows = tiny ? 4 : 1, outputs = q35::hc_rank + (head ? 0 : q35::streams);
         const float* gamma = f.get<float>(p + "norm", n);
         auto* dg = up<float>(gamma, n * sizeof(float));
         const uint16_t* down = f.get<uint16_t>(p + "down", n);
         auto* dd = up<uint16_t>(down, n * sizeof(uint16_t));
         const uint16_t* up_w = f.get<uint16_t>(p + "up", n);
         auto* du = up<uint16_t>(up_w, n * sizeof(uint16_t));
-        q35::hc_norm_cpu_order<<<dim3(rows, q35::hc_streams), 256>>>(stream, dg, eps, norm);
-        const dim3 grid_down((outputs + 7) / 8, rows), grid_up(q35::hc_width / 8, rows);
+        q35::hc_norm_cpu_order<<<dim3(rows, q35::streams), 256>>>(stream, dg, eps, norm);
+        const dim3 grid_down((outputs + 7) / 8, rows), grid_up(q35::width / 8, rows);
         if (tiny) {
             q35::hc_down_cpu_order<true><<<grid_down, 256>>>(dd, norm, lo, di, outputs);
             q35::hc_up_cpu_order<true><<<grid_up, 256>>>(du, norm, lo, mixed, head);
@@ -493,13 +493,13 @@ int main(int argc, char** argv) {
         const int ctl[4] = {};
         int map[GV];
         for (int h = 0; h < GV; ++h) map[h] = h % GK;
-        const auto* dctl = up<int>(ctl, sizeof ctl);
+        auto* dctl = up<int>(ctl, sizeof ctl);
         const auto* dmap = up<int>(map, sizeof map);
         namespace q35 = fnx::q35;
         q35::gdn_conv_cpu_order<<<dim3(rows, 2 * GK + GV), GH>>>(
-            dqkvz, hist, dcv, dctl, GK, GV, eps, mixed);
-        q35::gdn_scan_cpu_order<<<dim3(GV, GH / 32), 32>>>(mixed, dab, ddt, dsa, S, dmap, GK, GV, rows, out);
-        q35::gdn_gate_cpu_order<<<dim3(rows, GV), GH>>>(dqkvz, dgm, GK, GV, eps, out);
+            dqkvz, hist, dcv, dctl, GK, GV, rows, eps, mixed, {});
+        q35::gdn_scan_cpu_order<<<dim3(GV, GH / 32), 32>>>(mixed, dab, ddt, dsa, S, dmap, GK, GV, rows, out, {});
+        q35::gdn_gate_cpu_order<<<dim3(rows, GV), GH>>>(dqkvz, dgm, GK, GV, rows, eps, out, {});
         CK(cudaGetLastError());
         fail |= compare("native GDN output", out, f.get<float>("gdn_out", n), size_t(rows) * GZ);
         const float* want = f.get<float>("gdn_state", n);
@@ -509,6 +509,42 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < GH; ++i)
                     transposed[(h * GH + i) * GH + j] = want[(h * GH + j) * GH + i];
         fail |= compare("native GDN state", S, transposed.data(), n);
+
+        constexpr int window = 16, kept = 7;
+        const size_t state_bytes = n * sizeof(float), hist_bytes = 3 * GC * sizeof(float);
+        float *snap, *hsnap;
+        CK(cudaMalloc(&snap, (window - 1) * state_bytes));
+        CK(cudaMalloc(&hsnap, (window - 1) * hist_bytes));
+        CK(cudaMemset(S, 0, state_bytes));
+        CK(cudaMemset(hist, 0, 2 * hist_bytes));
+        q35::GdnCpuSegments decode{};
+        decode.snap = snap;
+        decode.hsnap = hsnap;
+        decode.decode = true;
+        auto run_window = [&](int first, int count, int parity) {
+            CK(cudaMemcpy(dctl + 1, &parity, sizeof parity, cudaMemcpyHostToDevice));
+            auto* in = dqkvz + size_t(first) * (GC + GZ);
+            auto* m = mixed + size_t(first) * GC;
+            auto* o = out + size_t(first) * GZ;
+            q35::gdn_conv_cpu_order<<<dim3(count, 2 * GK + GV), GH>>>(
+                in, hist, dcv, dctl, GK, GV, count, eps, m, decode);
+            q35::gdn_history_cpu_order<<<(GC + 255) / 256, 256>>>(
+                in, hist, dctl, GC, GC + GZ, count, decode);
+            q35::gdn_scan_cpu_order<<<dim3(GV, GH / 32), 32>>>(
+                m, dab + size_t(first) * 2 * GV, ddt, dsa, S, dmap, GK, GV, count, o, decode);
+            q35::gdn_gate_cpu_order<<<dim3(count, GV), GH>>>(in, dgm, GK, GV, count, eps, o, decode);
+            CK(cudaGetLastError());
+        };
+        run_window(0, window, 0);
+        CK(cudaMemcpy(S, snap + (kept - 1) * (state_bytes / 4), state_bytes, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(hist + 3 * GC, hsnap + (kept - 1) * 3 * GC, hist_bytes, cudaMemcpyDeviceToDevice));
+        int parity = 1;
+        for (int r = kept; r < rows; r += window) {
+            run_window(r, std::min(window, rows - r), parity);
+            parity ^= 1;
+        }
+        fail |= compare("native GDN rollback output", out, f.get<float>("gdn_out", n), size_t(rows) * GZ);
+        fail |= compare("native GDN rollback state", S, transposed.data(), transposed.size());
     }
     CK(cudaDeviceSynchronize());
     std::printf("%s\n", fail ? "EXACTNESS PROBE FAILED" : "all CPU-order kernels bit-exact on this device");

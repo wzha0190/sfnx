@@ -1374,8 +1374,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (env_flag("FNX_Q35_HC_CPU_ORDER") &&
         (!env_flag("FNX_Q35_AB_BF16") || !env_flag("FNX_Q35_QKVZ_CPU_ORDER")))
         throw std::runtime_error("35b: CPU-order HC needs BF16 beta/alpha and CPU-order QKVZ");
-    if (env_flag("FNX_Q35_GDN_CPU_ORDER") && !env_flag("FNX_Q35_HC_CPU_ORDER"))
-        throw std::runtime_error("35b: CPU-order prompt GDN requires CPU-order HC");
+    if (env_flag("FNX_Q35_GDN_CPU_ORDER") &&
+        (!env_flag("FNX_Q35_HC_CPU_ORDER") || env_flag("FNX_RM400_COMPACT_SNAPSHOTS")))
+        throw std::runtime_error("35b: CPU-order GDN requires CPU-order HC and full rollback states");
     if (env_flag("FNX_Q35_REC_Q8K") &&
         (&q35_split != &q35::whole_k_blocks || env_flag("FNX_Q35_RECURRENT_MMQ") ||
          env_flag("FNX_Q35_TRUNK_MMQ") || env_flag("FNX_Q35_PREFILL_MMQ")))

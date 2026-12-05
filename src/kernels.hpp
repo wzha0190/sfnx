@@ -52,7 +52,7 @@ void q35_hc_read_cpu_order(float* residual, const float* branch, const float* pr
                            const Q8S& down, const Q8S& up, float* inject, float* mixed, float* scratch,
                            float eps, int rows, bool tiny, void* st);
 void q35_hc_scatter_cpu_order(float* residual, const float* branch, const float* inject, int rows, void* st);
-void q35_gdn_prompt_cpu_order(const float* qkvz, const float* ab, const float* history, const float* conv,
+void q35_gdn_prompt_cpu_order(const float* qkvz, const float* ab, float* history, const float* conv,
                               const float* dt, const float* a, const float* gamma, float* state, const int* ctl,
                               int nk, int nv, const int* vmap, int rows, float eps, float* mixed, float* out,
                               void* st);
@@ -134,6 +134,12 @@ struct GdnLanes {
     bool first_snapshot = false;
     bool compact_snapshot = false;
 };
+#if FNX_35B
+void q35_gdn_decode_cpu_order(const float* qkvz, const float* ab, float* history, const float* conv,
+                              const float* dt, const float* a, const float* gamma, float* state, const int* ctl,
+                              int nk, int nv, const int* vmap, int rows, int segments, float eps, float* mixed,
+                              float* out, const GdnLanes& lanes, float* snap, float* hsnap, void* st);
+#endif
 // gdn_core over those rows at once (qkvz, ab and yq rows by window row; no cut-back snapshots: one row per lane)
 void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
                     float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st, float* y32 = nullptr);

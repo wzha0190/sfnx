@@ -2287,6 +2287,13 @@ void gdn_core(const float* qkvz, const float* ab, float* hist, const float* conv
     GdnLanes gl{};
     gl.first_snapshot = first_snapshot;
     gl.compact_snapshot = compact_snapshot;
+#if FNX_35B
+    if (env_flag("FNX_Q35_GDN_CPU_ORDER")) {
+        q35_gdn_decode_cpu_order(qkvz, ab, hist, convw, dt, a, nw, S, ctl, nk, nv, vmap, T, 1, eps,
+                                  scratch, y32, gl, snap, hsnap, st);
+        return;
+    }
+#endif
 #define FNX_GDN(t) k_gdn_core<t><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, gl)
     switch (T) {
         case 1: FNX_GDN(1); break;
@@ -2315,6 +2322,13 @@ void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, cons
                     float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st, float* y32) {
     if (T < 1 || T > MAXT) throw std::runtime_error("gdn_core_lanes: T out of range");
     if (!gl.S || !gl.hist || !gl.ctl) throw std::runtime_error("gdn_core_lanes: no lane rows");
+#if FNX_35B
+    if (env_flag("FNX_Q35_GDN_CPU_ORDER")) {
+        q35_gdn_decode_cpu_order(qkvz, ab, nullptr, convw, dt, a, nw, nullptr, nullptr, nk, nv, vmap, 1, T, eps,
+                                  scratch, y32, gl, nullptr, nullptr, st);
+        return;
+    }
+#endif
     int8_t* tq;
     float* td;
     twin_of(yq, nv * HS, tq, td);
@@ -2328,6 +2342,13 @@ void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const
                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st, float* y32) {
     if (nseg < 1 || T < 1 || nseg * T > MAXT) throw std::runtime_error("gdn_core_segs: segments out of range");
     if (!gl.S || !gl.hist || !gl.ctl || !gl.row0 || !gl.snap || !gl.hsnap) throw std::runtime_error("gdn_core_segs: no segment rows");
+#if FNX_35B
+    if (env_flag("FNX_Q35_GDN_CPU_ORDER")) {
+        q35_gdn_decode_cpu_order(qkvz, ab, nullptr, convw, dt, a, nw, nullptr, nullptr, nk, nv, vmap, T, nseg, eps,
+                                  scratch, y32, gl, gl.snap, gl.hsnap, st);
+        return;
+    }
+#endif
     cudaStream_t s = (cudaStream_t) st;
     int8_t* tq;
     float* td;

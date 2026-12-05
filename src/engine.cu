@@ -194,7 +194,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
 #endif
         b->qkvz = dalloc<float>((size_t) MAXT * (w.conv_ch() + w.nv() * HS));
         b->ab = dalloc<float>((size_t) MAXT * 2 * w.nv());
-        b->gdn_scratch = dalloc<float>(gdn_scratch_floats(w.nv()));
+        size_t gdn_floats = gdn_scratch_floats(w.nv());
+#if FNX_35B
+        if (env_flag("FNX_Q35_GDN_CPU_ORDER"))
+            gdn_floats = std::max(gdn_floats, size_t(MAXT) * w.conv_ch());
+#endif
+        b->gdn_scratch = dalloc<float>(gdn_floats);
         b->qg = dalloc<float>((size_t) MAXT * NQH * 2 * HD);
         b->k = dalloc<float>((size_t) MAXT * NKVH * HD);
         b->v = dalloc<float>((size_t) MAXT * NKVH * HD);
