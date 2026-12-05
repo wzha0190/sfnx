@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
         const int n_embd = llama_model_n_embd(model);
         mtmd_context_params mcp = mtmd_context_params_default();
-        mcp.use_gpu = true;
+        mcp.use_gpu = gpu;
         mcp.n_threads = 8;
         mtmd_context* mctx = mtmd_init_from_file(argv[2], model, mcp);
         if (!mctx) throw std::runtime_error("mtmd_init_from_file failed");
@@ -156,6 +156,11 @@ int main(int argc, char** argv) {
         cp.n_ctx = (uint32_t) (cells.size() + N + 64);
         apply_yarn(cp);   // a scaled build's picture teacher
         cp.n_batch = cp.n_ubatch = 512;
+        if (const char* threads = std::getenv("IMG_LOGREF_THREADS")) {
+            const int count = std::atoi(threads);
+            if (count < 1) throw std::runtime_error("IMG_LOGREF_THREADS must be positive");
+            cp.n_threads = cp.n_threads_batch = count;
+        }
         llama_context* ctx = llama_init_from_model(model, cp);
         if (!ctx) return 1;
         llama_pos n_past = 0;
