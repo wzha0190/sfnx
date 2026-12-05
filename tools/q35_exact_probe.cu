@@ -6,6 +6,7 @@
 #include "../src/q35_cpu_gdn.cuh"
 #include "../src/q35_cpu_hc.cuh"
 #include "../src/q35_cpu_order.cuh"
+#include "../src/q35_cpu_ple.cuh"
 #include "../src/q35_glibc_math.hpp"
 
 #include <cuda_fp16.h>
@@ -359,6 +360,51 @@ static int check_hc(const Fixture& f) {
     return fail;
 }
 
+static int check_ple(const Fixture& f) {
+    namespace q35 = fnx::q35;
+    size_t n;
+    const float eps = *f.get<float>("gdn_eps", n);
+    const auto floats = [&](const char* name) {
+        const float* src = f.get<float>(name, n);
+        return up<float>(src, n * sizeof(float));
+    };
+    const auto bytes = [&](const char* name) {
+        const uint8_t* src = f.get<uint8_t>(name, n);
+        return up<uint8_t>(src, n);
+    };
+    constexpr int rows = 4, blocks = q35::width / 256;
+    auto* R = floats("hc_scattered");
+    auto* embedding = floats("ple_embedding");
+    auto* wk = bytes("ple_key");
+    auto* wv = bytes("ple_value");
+    auto* hist = floats("ple_history");
+    auto* kn = floats("ple_norm_key");
+    auto* qn = floats("ple_norm_query");
+    auto* cn = floats("ple_norm_conv");
+    auto* conv = floats("ple_conv1d");
+    Q8K* q;
+    float *key, *value, *gated, *normalized, *snapshots;
+    CK(cudaMalloc(&q, rows * blocks * sizeof(Q8K)));
+    CK(cudaMalloc(&key, rows * q35::hc_width * sizeof(float)));
+    CK(cudaMalloc(&value, rows * q35::width * sizeof(float)));
+    CK(cudaMalloc(&gated, rows * q35::hc_width * sizeof(float)));
+    CK(cudaMalloc(&normalized, rows * q35::hc_width * sizeof(float)));
+    CK(cudaMalloc(&snapshots, (rows - 1) * 9 * q35::hc_width * sizeof(float)));
+    k_q8k<<<rows * blocks, 32>>>(embedding, q, rows * blocks);
+    q35::project_cpu_order<true><<<dim3(q35::hc_width / 16, rows), 128>>>(wk, q, key, blocks, q35::hc_width, rows, 0);
+    q35::project_cpu_order<true><<<dim3(q35::width / 16, rows), 128>>>(wv, q, value, blocks, q35::width, rows, 0);
+    q35::ple_gate_cpu_order<<<dim3(rows, q35::streams), 256>>>(R, key, value, kn, qn, cn, eps, gated, normalized);
+    q35::ple_conv_cpu_order<rows><<<q35::hc_width / 256, 256>>>(R, gated, normalized, conv, hist, snapshots, rows);
+    CK(cudaGetLastError());
+    const float* want = f.get<float>("ple_out", n);
+    int fail = compare("PLE output", R, want, n);
+    const float* tail = f.get<float>("ple_tail", n);
+    fail |= compare("PLE state", hist, tail, n);
+    void* buffers[] = {R, embedding, wk, wv, hist, kn, qn, cn, conv, q, key, value, gated, normalized, snapshots};
+    for (void* p : buffers) CK(cudaFree(p));
+    return fail;
+}
+
 int main(int argc, char** argv) {
     const bool kernels_only = argc == 3 && std::string(argv[2]) == "--kernels-only";
     if (argc != 2 && !kernels_only) {
@@ -371,7 +417,9 @@ int main(int argc, char** argv) {
     std::string stem = argv[1];
     if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, ".bin") == 0) stem.resize(stem.size() - 4);
     const Fixture f = load(stem);
-    int fail = check_attention(f) | check_hc(f);
+    int fail = check_attention(f);
+    fail |= check_hc(f);
+    fail |= check_ple(f);
     size_t n;
 
     // exhaustive transcendental ports, in 2^28 chunks

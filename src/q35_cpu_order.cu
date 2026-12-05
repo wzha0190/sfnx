@@ -3,6 +3,7 @@
 #include "q35_cpu_gdn.cuh"
 #include "q35_cpu_hc.cuh"
 #include "q35_cpu_order.cuh"
+#include "q35_cpu_ple.cuh"
 
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,8 @@ void q35_project_cpu_order(const DW& w, const void* packed, float* output, int r
                            int row_offset, void* stream) {
     if (logical_rows < 1 || row_offset < 0 || (logical_rows > 1 && rows > logical_rows - row_offset))
         throw std::runtime_error("35b: invalid logical width for CPU-order projection");
+    if (!w.p || !packed || !output || rows < 1 || w.n_in < 256 || w.n_in % 256 || w.n_out < 1)
+        throw std::runtime_error("35b: invalid CPU-order K-block projection");
     const auto* weights = static_cast<const uint8_t*>(w.p);
     const auto* input = static_cast<const q35::Q8KBlock*>(packed);
     const int blocks = w.n_in / 256;
@@ -117,6 +120,20 @@ void q35_gdn_decode_cpu_order(const float* qkvz, const float* ab, float* history
     const q35::GdnCpuSegments batch{lanes.S, lanes.hist, lanes.ctl, lanes.row0, snap, hsnap, true};
     launch_cpu_gdn(qkvz, ab, history, conv, dt, a, gamma, state, ctl, nk, nv, vmap, rows, segments, eps,
                    mixed, out, batch, static_cast<cudaStream_t>(stream));
+}
+
+void q35_ple_post_cpu_order(float* residual, const float* key, const float* value, const float* kn,
+                            const float* qn, const float* cn, const float* conv, float* history, float* snapshots,
+                            int rows, float eps, float* scratch, void* stream) {
+    if (rows < 1 || rows > MAXT)
+        throw std::runtime_error("35b: CPU-order PLE needs a native window");
+    const auto s = static_cast<cudaStream_t>(stream);
+    auto* norm = scratch + size_t(rows) * q35::hc_width;
+    q35::ple_gate_cpu_order<<<dim3(rows, q35::streams), 256, 0, s>>>(residual, key, value, kn, qn, cn, eps, scratch, norm);
+    check_launch("35b: CPU-order PLE gate");
+    q35::ple_conv_cpu_order<MAXT><<<q35::hc_width / 256, 256, 0, s>>>(
+        residual, scratch, norm, conv, history, snapshots, rows);
+    check_launch("35b: CPU-order PLE convolution");
 }
 
 }  // namespace fnx

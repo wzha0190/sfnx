@@ -42,6 +42,7 @@ void q35_qkvz_q8k(const DW&, const float* x, void* packed, float* out, int rows,
                   int logical_rows = 0, int row_offset = 0);
 void q35_project_cpu_order(const DW&, const void* packed, float* out, int rows, int logical_rows, int row_offset,
                            void* st);
+void q35_pack_cpu_order(const float* input, void* packed, int cols, int rows, void* st);
 size_t q35_hc_bf16_floats(int rows);
 void q35_ab_bf16(const float* weights, const float* x, float* out, int output, int rows, void* st, bool tiny = false);
 void q35_ab_cpu_order(const float* weights, const float* x, float* out, int output, int rows, bool tiny, void* st);
@@ -52,6 +53,9 @@ void q35_hc_read_cpu_order(float* residual, const float* branch, const float* pr
                            const Q8S& down, const Q8S& up, float* inject, float* mixed, float* scratch,
                            float eps, int rows, bool tiny, void* st);
 void q35_hc_scatter_cpu_order(float* residual, const float* branch, const float* inject, int rows, void* st);
+void q35_ple_post_cpu_order(float* residual, const float* key, const float* value, const float* kn,
+                            const float* qn, const float* cn, const float* conv, float* history, float* snapshots,
+                            int rows, float eps, float* scratch, void* st);
 void q35_gdn_prompt_cpu_order(const float* qkvz, const float* ab, float* history, const float* conv,
                               const float* dt, const float* a, const float* gamma, float* state, const int* ctl,
                               int nk, int nv, const int* vmap, int rows, float eps, float* mixed, float* out,

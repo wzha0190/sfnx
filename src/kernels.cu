@@ -993,6 +993,14 @@ __global__ void k_q35_q8k_pack(const float* x, Q35Q8KBlock* packed) {
     if (!(j % 16)) b.sums[j / 16] = int16_t(q);
 }
 
+void q35_pack_cpu_order(const float* input, void* packed, int cols, int rows, void* st) {
+    if (!input || !packed || cols < 256 || cols % 256 || rows < 1 || rows > 512)
+        throw std::runtime_error("35b: invalid CPU-order Q8_K pack dimensions");
+    k_q35_q8k_pack<<<rows * (cols / 256), 256, 0, static_cast<cudaStream_t>(st)>>>(
+        input, static_cast<Q35Q8KBlock*>(packed));
+    ck_launch("35b: CPU-order Q8_K pack");
+}
+
 // A subgroup combines the integer terms of one original weight block before
 // applying its scales. The compact local order is GGUF order.
 template <bool Q4>
@@ -1793,6 +1801,12 @@ void attn_prompt_merge(const float* own, const float* recv, const float* qg, flo
 #if FNX_KPART == 0
 void ple_post(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc, const float* convw,
               float* hist, float* hsnap, int T, float eps, void* st, float* scratch) {
+#if FNX_35B
+    if (env_flag("FNX_Q35_PLE_CPU_ORDER")) {
+        q35_ple_post_cpu_order(R, key, value, nk, nq, nc, convw, hist, hsnap, T, eps, scratch, st);
+        return;
+    }
+#endif
     float* gated = scratch;   // gated, then normalized rows
     float* normd = scratch + (size_t) T * D;
     k_ple_gate<<<dim3(HC, T), 1024, 0, (cudaStream_t) st>>>(R, key, value, nk, nq, nc, gated, normd, eps);

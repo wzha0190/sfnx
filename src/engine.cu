@@ -971,7 +971,11 @@ void Engine::q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L) 
 }
 
 void Engine::q35_ple_project(int T, CardBuf& b, const CardW& w) {
-    if (b.q35_mmq_trunk) {
+    if (env_flag("FNX_Q35_PLE_CPU_ORDER")) {
+        q35_pack_cpu_order(b.ple_emb, b.q35_rec_q8k, N, T, b.st);
+        q35_project_cpu_order(w.ple_key, b.q35_rec_q8k, b.ple_key, T, 1, 0, b.st);
+        q35_project_cpu_order(w.ple_value, b.q35_rec_q8k, b.ple_val, T, 1, 0, b.st);
+    } else if (b.q35_mmq_trunk) {
         q35_mmq_project(w.ple_key, b.ple_emb, N, nullptr, b.q35_mmq, b.ple_key, T, b.st);
         q35_mmq_project(w.ple_value, b.ple_emb, N, nullptr, b.q35_mmq, b.ple_val, T, b.st);
     } else {

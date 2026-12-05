@@ -10,7 +10,7 @@ import numpy as np
 from gguf import GGUFReader, dequantize
 
 from q35_cpu_dot_replay import CpuDot
-from q35_cpu_gdn_replay import CpuAttention, CpuGdn, CpuGraph, CpuHc
+from q35_cpu_gdn_replay import CpuAttention, CpuGdn, CpuGraph, CpuHc, CpuPle
 from q35_recurrent_trace_replay import ref_stages
 
 
@@ -114,6 +114,17 @@ def main():
         put(prefix + "mixed", mix)
         if raw is not None:
             put(prefix + "inj", raw * 4)
+    ple_prefix = "blk.1.ple"
+    embedding = rng.standard_normal((4, 2048), dtype="f4")
+    history = rng.standard_normal((8192, 9), dtype="f4")
+    put("ple_embedding", embedding)
+    put("ple_history", history.T)
+    for key in ("key", "value", "conv1d", "norm_key", "norm_query", "norm_conv"):
+        w = t[f"{ple_prefix}_{key}.weight"]
+        put("ple_" + key, dequantize(w.data, w.tensor_type) if key == "conv1d" else w.data)
+    ple, tail = CpuPle(a.graph_lib)(scattered, embedding, t, ple_prefix, eps, history, keep_history=True)
+    put("ple_out", ple)
+    put("ple_tail", tail.T)
     offset = 0
     with (a.out.with_suffix(".bin")).open("xb") as blob, (a.out.with_suffix(".txt")).open("x") as manifest:
         for name, value in arrays.items():

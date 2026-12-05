@@ -1259,7 +1259,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     hc_write(p.R, p.bo_f, p.inj_f, C, s);
                     apply = false;
 #if FNX_35B
-                    if (p.q35_mmq && C < 64) {
+                    if (env_flag("FNX_Q35_PLE_CPU_ORDER")) {
+                        q35_pack_cpu_order(p.ple_emb, p.q35_rec_q8k, N, C, s);
+                        q35_project_cpu_order(w.ple_key, p.q35_rec_q8k, p.ple_key, C, C, 0, s);
+                        q35_project_cpu_order(w.ple_value, p.q35_rec_q8k, p.ple_val, C, C, 0, s);
+                    } else if (p.q35_mmq && C < 64) {
                         q35_mmq_project(w.ple_key, p.ple_emb, N, nullptr, p.q35_mmq, p.ple_key, C, s);
                         q35_mmq_project(w.ple_value, p.ple_emb, N, nullptr, p.q35_mmq, p.ple_val, C, s);
                     } else {
