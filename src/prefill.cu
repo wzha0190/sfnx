@@ -1170,16 +1170,49 @@ void Engine::prefill_impl(const std::vector<int>& tokens, int after, bool last_l
     static const bool host_parallel = env_flag("FNX_RM400_PF_HOST_PARALLEL");
     static const bool host_timing = env_flag("FNX_RM400_PF_HOST_TIMING");
     const bool ram = m_.ple_rows->mode() == PleRows::Mode::RAM;
+#if FNX_35B
+    const auto images = env_flag("FNX_Q35_IMAGE_BATCH_PLE") ? lanes_[(size_t) cur_].images : std::vector<Image>{};
+    const auto temporal_pos = [&](int cell) {
+        int reduction = 0;
+        for (const auto& image : images) {
+            if (cell < image.cell) break;
+            if (cell < image.cell + image.n) return image.cell - reduction;
+            reduction += image.n - std::max(image.nx, image.ny);
+        }
+        return cell - reduction;
+    };
+#endif
     auto embed = [&](size_t i0, const std::vector<PfChunk>& ch) {
         size_t i = i0;
         for (const PfChunk& c : ch) {
             const int begin = h0 + (int) i, n = (int) c.tokens.size();
             float* const emb = pf_emb_[c.set];
             float* const ple = pf_ple_[c.set];
+            std::function<int(int)> token_at = tok_at;
+#if FNX_35B
+            if (std::any_of(images.begin(), images.end(), [&](const Image& image) {
+                    return begin >= image.cell && begin + n <= image.cell + image.n;
+                })) {
+                const int first_pos = temporal_pos(begin);
+                // mtmd's embedding batch resolves its own prefix by row,
+                // but predecessors outside that batch by temporal position.
+                token_at = [&, begin, first_pos](int cell) {
+                    if (cell >= begin) return tok_at(cell);
+                    const int position = first_pos + cell - begin;
+                    int left = 0, right = begin;
+                    while (left < right) {
+                        const int middle = left + (right - left) / 2;
+                        if (temporal_pos(middle) <= position) left = middle + 1;
+                        else right = middle;
+                    }
+                    return left == 0 ? -1 : tok_at(left - 1);
+                };
+            }
+#endif
             if (host_parallel && ram && i0 == 0 && n >= 256) {
                 const auto prepare = [&](int part) {
                     const int lo = part * n / 4, hi = (part + 1) * n / 4;
-                    embed_rows(begin + lo, hi - lo, tok_at, emb + (size_t) lo * N, ple + (size_t) lo * N);
+                    embed_rows(begin + lo, hi - lo, token_at, emb + (size_t) lo * N, ple + (size_t) lo * N);
                 };
                 // Destroy/join futures before the callable on any exception.
                 std::future<void> workers[3];
@@ -1187,7 +1220,7 @@ void Engine::prefill_impl(const std::vector<int>& tokens, int after, bool last_l
                 prepare(3);
                 for (auto& worker : workers) worker.get();
             } else {
-                embed_rows(begin, n, tok_at, emb, ple);
+                embed_rows(begin, n, token_at, emb, ple);
             }
             i += c.tokens.size();
         }
