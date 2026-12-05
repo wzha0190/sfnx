@@ -39,35 +39,40 @@ Q35_SORT_HD inline int* router_partition(const float* score, int* begin, int* en
     }
 }
 
-Q35_SORT_HD inline void router_sort(const float* score, int* ids) {
+Q35_SORT_HD inline void router_top(const float* score, int* ids) {
     constexpr int small = 16, depth_limit = 16;  // 2 * floor(log2(256))
     static_assert(experts == 256);
     for (int i = 0; i < experts; ++i) ids[i] = i;
-    struct Range { int* first; int* last; int depth; };
-    Range stack[depth_limit + 1] = {{ids, ids + experts, depth_limit}};
-    int used = 1;
-    while (used) {
-        Range r = stack[--used];
-        while (r.last - r.first > small) {
-            if (r.depth == 0) {
-                const int n = int(r.last - r.first);
-                for (int i = n / 2 - 1; i >= 0; --i)
-                    qsa_replace_heap(score, r.first, n, i, r.first[i]);
-                for (int i = n - 1; i > 0; --i) {
-                    const int x = r.first[i];
-                    r.first[i] = r.first[0];
-                    qsa_replace_heap(score, r.first, i, 0, x);
-                }
-                break;
-            }
-            --r.depth;
-            int* cut = router_partition(score, r.first, r.last);
-            stack[used++] = {r.first, cut, r.depth};
-            r.first = cut;
+    // Finish partition leaves from left to right. Partitions entirely to
+    // the right of the requested prefix cannot affect the final insertion
+    // pass, which moves only strictly greater scores.
+    struct Range { int first; int last; int depth; };
+    Range stack[depth_limit + 1] = {{0, experts, depth_limit}};
+    int used = 1, sorted_end = 0;
+    while (used != 0) {
+        Range range = stack[--used];
+        int* first = ids + range.first;
+        int* last = ids + range.last;
+        while (last - first > small && range.depth != 0) {
+            --range.depth;
+            int* cut = router_partition(score, first, last);
+            if (cut < ids + top_experts)
+                stack[used++] = {int(cut - ids), int(last - ids), range.depth};
+            last = cut;
         }
+        if (last - first > small) {
+            const int n = int(last - first);
+            for (int i = n / 2 - 1; i >= 0; --i)
+                qsa_replace_heap(score, first, n, i, first[i]);
+            for (int i = n - 1; i > 0; --i) {
+                const int value = first[i];
+                first[i] = first[0];
+                qsa_replace_heap(score, first, i, 0, value);
+            }
+        }
+        sorted_end = int(last - ids);
     }
-    // ggml's sort finishes partitions with a stable insertion pass.
-    for (int i = 1; i < experts; ++i) {
+    for (int i = 1; i < sorted_end; ++i) {
         const int value = ids[i];
         int j = i;
         while (j && score[value] > score[ids[j - 1]]) {
