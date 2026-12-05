@@ -29,7 +29,7 @@ Q35_MATH_HD inline double u2d(uint64_t u) { double f; std::memcpy(&f, &u, 8); re
 // Runtime indexing a function-local constexpr array in nvcc puts 256
 // bytes on each thread's stack. Keep the immutable lookup in device memory.
 #if defined(__CUDA_ARCH__)
-inline __device__ const uint64_t exp2_data[32] = {
+static __device__ const uint64_t exp2_data[32] = {
 #else
 inline constexpr uint64_t exp2_data[32] = {
 #endif
