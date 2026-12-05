@@ -4,7 +4,8 @@
 // the encoder's rows (strata-vision records), llama.cpp's own (t, h, w) per image cell, and the steps' logits.
 //
 //   img_logref MODEL.gguf MMPROJ.gguf IMAGE QUESTION N OUT_PREFIX [CONT.lgr]   (CONT: take its tokens instead of greedy)
-//   env IMG_LOGREF_GPU=0: the language model on the CPU (the encoder stays on the GPU: the same rows)
+//   env IMG_LOGREF_GPU=0: run both the language model and the encoder on the CPU
+//   env IMG_LOGREF_THREADS=N: set the language model's CPU thread count
 //     OUT_PREFIX.bin (the cells' tokens, ref .bin), .sve (the image rows), .pos (t h w per image cell, text), .lgr
 #include <algorithm>
 #include <cmath>
