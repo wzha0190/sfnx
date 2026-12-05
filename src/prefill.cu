@@ -1089,9 +1089,21 @@ void Engine::plan_prompt_arithmetic(const std::vector<int>& tokens) {
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     std::fprintf(stderr, "35b: planned expert counts for %zu prompt tokens in %.3f s\n", tokens.size(), seconds);
 }
+
+void Engine::prefill_last_logits(const std::vector<int>& tokens) {
+    if (tokens.empty() || mtp_ || q35_planning_ || pf_c_ != q35_prompt_width ||
+        !cb_[0]->q35_angles || !cb_[0]->q35_ffn_q8k || !m_.cards[0].q35_rec_from)
+        throw std::runtime_error("35b: prefill logits need CPU-order attention and FFN, MTP off and 512-row batches");
+    if (cur_ == q35_prompt_lane_) q35_prompt_end_ = 0;
+    prefill_impl(tokens, -1, true);
+}
 #endif
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
+    prefill_impl(tokens, after, false);
+}
+
+void Engine::prefill_impl(const std::vector<int>& tokens, int after, bool last_logits) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     bool draft = mtp_ != nullptr;
 #if FNX_35B
@@ -1191,7 +1203,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         for (const PfChunk& c : ch) end += c.tokens.size();
         span = std::min(per, 2 * span);
         std::vector<PfChunk> next = chunks_of(end, (int) ((k + 1) & 1), span);
-        prefill_pass(ch, staging, [&] { embed(end, next); });
+        prefill_pass(ch, staging, last_logits && next.empty(), [&] { embed(end, next); });
         size_t completed = i;
         for (const PfChunk& c : ch) {
             completed += c.tokens.size();
@@ -1208,7 +1220,8 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     }
 }
 
-void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between) {
+void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, [[maybe_unused]] bool last_logits,
+                         const std::function<void()>& between) {
     bool draft = mtp_ != nullptr;
 #if FNX_35B
     draft = draft && !q35_planning_;
@@ -1714,6 +1727,25 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             });
         }
     }
+#if FNX_35B
+    if (last_logits) {
+        use(nk - 1);
+        each([&](int, CardBuf& b, const CardW& w, Pf& p) {
+            const size_t r = C - 1;
+            ckc(cudaMemcpyAsync(b.ctl, p.ctl, 2 * sizeof(int), cudaMemcpyDeviceToDevice, b.st), "prefill head control");
+            ckc(cudaMemcpyAsync(b.R, p.R + r * D, D * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "prefill head residual");
+            ckc(cudaMemcpyAsync(b.bo_a, p.bo_a + r * N, N * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "prefill head mixer");
+            ckc(cudaMemcpyAsync(b.inj_a, p.inj_a + r * HC, HC * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "prefill head inject");
+            const auto* tag = reinterpret_cast<const unsigned*>(b.ctl + 1);
+            ring_sum(b.ring, b.bo_a, 1, tag, 2 * NL - 2, b.st);
+            // The reference selects its output row before the last FFN.
+            ffn_half(1, 2 * NL - 1, b, w, w.L.back(), b.R, b.ctl);
+            hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed,
+                    b.inj_a, b.hcs, b.ring.err, 1, b.st, b.xq);
+            q35_head_project(1, b, w);
+        });
+    }
+#endif
     // Start 35B with the same native draft math in prompt catch-up and decode.
     // This is a correctness control, not yet the batched MTP prefill path.
     static const bool draft8 = FNX_35B || env_flag("FNX_PF_DRAFT8");

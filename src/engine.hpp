@@ -74,6 +74,9 @@ public:
     // Compute the prompt's noncausal Q6_K dispatch metadata on an empty
     // lane. A retained prefix can resume an existing plan for the same prompt.
     void plan_prompt_arithmetic(const std::vector<int>& tokens);
+    // Select the last row of an unsplit logical prefill directly.
+    // On return all new cells are committed; last_logits(1) holds the head.
+    void prefill_last_logits(const std::vector<int>& tokens);
 #endif
     std::function<void(int)> on_prefill_chunk;   // after each chunk of prefill(): the rows read so far
     // images. Token ids at or above IMAGE_TOK are image cells: the caller gives each picture's cells ids made from its
@@ -332,7 +335,8 @@ private:
         std::vector<int> tokens;
         int after, set;
     };
-    void prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between);
+    void prefill_impl(const std::vector<int>& tokens, int after, bool last_logits);
+    void prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool last_logits, const std::function<void()>& between);
     float* pf_emb_[PF_SETS] = {};   // pinned, a set per chunk of two passes: its token embeddings and PLE rows (PF_C rows of N), (position, tag)s
     float* pf_ple_[PF_SETS] = {};
     int* pf_ctl_[PF_SETS] = {};

@@ -75,7 +75,7 @@ static void dump_record(std::FILE* out, const std::string& name, int layer, int 
 // the reference prompt (through the prompt path when prefill, else in windows of MAXT), then the continuation of
 // REF.lgr in windows of T: the top 64 logits of each step to OUT.lgr (fnx_logref's format)
 static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, const char* ref_path, int T, const char* out_path,
-                      bool prefill, int read_rows = fnx::MAXT, bool split = false) {
+                      bool prefill, int read_rows = fnx::MAXT, bool split = false, [[maybe_unused]] bool prefill_head = false) {
     const std::vector<int> prompt = ref_tokens(prompt_path);
     if (prompt.empty()) { std::fprintf(stderr, "logits needs prompt tokens\n"); return 2; }
     if (T < 1 || T > fnx::MAXT) { std::fprintf(stderr, "T: 1..%d\n", fnx::MAXT); return 2; }
@@ -170,7 +170,23 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
         std::fprintf(stderr, "logits: %zu image(s)\n", imgs.size());
     }
 #if FNX_35B
-    if (fnx::env_flag("FNX_Q35_PROMPT_PLAN")) e.plan_prompt_arithmetic(feed);
+    if (!prefill_head && fnx::env_flag("FNX_Q35_PROMPT_PLAN")) e.plan_prompt_arithmetic(feed);
+    if (prefill_head) {
+        const auto t0 = std::chrono::steady_clock::now();
+        // mtmd calls the language model separately for leading text, image
+        // embeddings and trailing text. Keep those logical batch boundaries.
+        int cursor = 0;
+        for (const auto& image : imgs) {
+            if (cursor < image.cell) e.prefill({feed.begin() + cursor, feed.begin() + image.cell});
+            cursor = image.cell + image.n;
+            if (cursor >= int(feed.size())) throw std::runtime_error("prefill-head: trailing text is required");
+            e.prefill({feed.begin() + image.cell, feed.begin() + cursor});
+        }
+        e.prefill_last_logits({feed.begin() + cursor, feed.end()});
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "prefill with head: %zu tokens in %.3f s (%.0f tok/s)\n", feed.size(), sec, feed.size() / sec);
+        put_rows(e.last_logits(1), vocab, 0, 1);
+    } else
 #endif
     // the prompt: its last window's last row is step 0. FNX_PREFILL=1: all but its last token through the batched path
     if (prefill) {
@@ -1050,13 +1066,14 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             std::string prompt, ref, read, out, extra;
             int verify = 0;
             if (!(s >> prompt >> ref >> read >> verify >> out) || (s >> extra) ||
-                (read != "prefill" && read != "prefill-split" && read != "single" && read != "window"))
+                (read != "prefill" && read != "prefill-split" && read != "single" && read != "window" &&
+                 (!FNX_35B || read != "prefill-head")))
                 throw std::runtime_error("logits-list: invalid case " + std::to_string(n + 1));
             e.reset();
             std::fprintf(stderr, "logits-list: %s (read %s, verify %d) -> %s\n", prompt.c_str(), read.c_str(), verify, out.c_str());
             const int status = run_logits(m, e, prompt.c_str(), ref.c_str(), verify, out.c_str(),
                                           read == "prefill" || read == "prefill-split",
-                                          read == "single" ? 1 : fnx::MAXT, read == "prefill-split");
+                                          read == "single" ? 1 : fnx::MAXT, read == "prefill-split", read == "prefill-head");
             if (status != 0) return status;
             ++n;
         }
