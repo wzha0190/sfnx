@@ -7,6 +7,7 @@
 #include "../src/q35_cpu_hc.cuh"
 #include "../src/q35_cpu_order.cuh"
 #include "../src/q35_cpu_ple.cuh"
+#include "../src/q35_cpu_qsa.cuh"
 #include "../src/q35_glibc_math.hpp"
 
 #include <cuda_fp16.h>
@@ -18,7 +19,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -405,6 +408,39 @@ static int check_ple(const Fixture& f) {
     return fail;
 }
 
+static int check_qsa(const Fixture& f) {
+    namespace q35 = fnx::q35;
+    size_t n;
+    if (f.a.find("qsa_q") == f.a.end()) return 0;
+    const float* q = f.get<float>("qsa_q", n);
+    const int rows = n / (q35::idx_dim * q35::idx_heads);
+    auto* dq = up<float>(q, n * sizeof(float));
+    const __half* k = f.get<__half>("qsa_key", n);
+    const int padded = n / q35::idx_dim;
+    auto* dk = up<__half>(k, n * sizeof(__half));
+    const uint8_t* want_mask = f.get<uint8_t>("qsa_mask", n);
+    const int kv = n / rows, first = kv - rows;
+    const size_t bits = n;
+    uint8_t* mask;
+    float* scores;
+    CK(cudaMalloc(&mask, bits));
+    CK(cudaMemset(mask, 0, bits));
+    CK(cudaMalloc(&scores, size_t(rows) * padded * sizeof(float)));
+    q35::qsa_scores_cpu_order<<<dim3((padded + 7) / 8, rows), 256>>>(dq, dk, scores, first, padded);
+    q35::qsa_mask_cpu_order<<<(rows + 31) / 32, 32>>>(scores, mask, first, kv, padded);
+    CK(cudaGetLastError());
+    const float* want = f.get<float>("qsa_scores", n);
+    int fail = compare("QSA scores", scores, want, n);
+    std::vector<uint8_t> got(bits);
+    CK(cudaMemcpy(got.data(), mask, bits, cudaMemcpyDeviceToHost));
+    const size_t equal = std::inner_product(got.begin(), got.end(), want_mask, size_t(0), std::plus<>(), std::equal_to<>());
+    std::printf("QSA mask     bit-equal %zu / %zu\n", equal, bits);
+    fail |= equal != bits;
+    void* buffers[] = {dq, dk, scores, mask};
+    for (void* p : buffers) CK(cudaFree(p));
+    return fail;
+}
+
 int main(int argc, char** argv) {
     const bool kernels_only = argc == 3 && std::string(argv[2]) == "--kernels-only";
     if (argc != 2 && !kernels_only) {
@@ -420,6 +456,7 @@ int main(int argc, char** argv) {
     int fail = check_attention(f);
     fail |= check_hc(f);
     fail |= check_ple(f);
+    fail |= check_qsa(f);
     size_t n;
 
     // exhaustive transcendental ports, in 2^28 chunks

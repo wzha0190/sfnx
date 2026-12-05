@@ -181,8 +181,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b->q35_qkvz_q8k = w.q35_qkvz_q8k;
             b->q35_qkvz_cpu_order = w.q35_qkvz_cpu_order;
             b->q35_rec_out = dalloc<float>((size_t) MAXT * w.nv() * HS);
-            const int cols = w.q35_qkvz_q8k ? N : w.nv() * HS;
+            const int cols = w.q35_rec_from ? 2 * N : w.q35_qkvz_q8k ? N : w.nv() * HS;
             b->q35_rec_q8k = dalloc<uint8_t>((size_t) MAXT * (cols / 256) * Q35_Q8K_BLOCK_BYTES);
+            if (w.q35_rec_from) {
+                b->q35_rec_halves = dalloc<float>(size_t(MAXT) * 2 * N);
+                b->q35_rec_stripe = dalloc<float>(size_t(MAXT) * (N / NCARD + 1));
+            }
         }
         b->q35_mmq_trunk = env_flag("FNX_Q35_TRUNK_MMQ");
         if (b->q35_mmq_trunk || env_flag("FNX_Q35_RECURRENT_MMQ")) {
@@ -965,9 +969,24 @@ void Engine::q35_gdn_input(int T, CardBuf& b, const LayerW& L) {
 }
 
 void Engine::q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L) {
-    if (b.q35_rec_q8k) q35_recurrent_q8k(L.ssm_out, b.q35_rec_out, w.nv() * HS, b.q35_rec_q8k, b.bo_a, T, b.st);
+    if (w.q35_rec_from) q35_gdn_collect(T, 1, 0, b, w, L, b.q35_rec_out, b.bo_a, (const unsigned*) (b.ctl + 1));
+    else if (b.q35_rec_q8k) q35_recurrent_q8k(L.ssm_out, b.q35_rec_out, w.nv() * HS, b.q35_rec_q8k, b.bo_a, T, b.st);
     else if (b.q35_mmq) q35_mmq_project(L.ssm_out, b.q35_rec_out, w.nv() * HS, w.ssm_pack32, b.q35_mmq, b.bo_a, T, b.st);
     else dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
+}
+
+void Engine::q35_gdn_collect(int rows, int logical_rows, int row_offset, CardBuf& b, const CardW& w, const LayerW& L,
+                             const float* input, float* output, const unsigned* tag) {
+    // The recurrent heads stay sharded. Gather activations before taking
+    // complete GGUF dots so the floats are accumulated in original K-block order.
+    const int call = 128 + NL + 2 * int(&L - w.L.data());
+    static_assert(128 + 3 * NL <= RING_CALLS, "recurrent gathers need two tags per layer");
+    q35_recurrent_halves(input, b.q35_rec_halves, w.q35_rec_from, w.nv() * HS, rows, b.st);
+    ring_sum(b.ring, b.q35_rec_halves, rows, tag, call, b.st);
+    ring_sum(b.ring, b.q35_rec_halves + size_t(rows) * N, rows, tag, call + 1, b.st);
+    q35_pack_recurrent_halves(b.q35_rec_halves, b.q35_rec_q8k, rows, b.st);
+    q35_project_cpu_order(L.ssm_out, b.q35_rec_q8k, b.q35_rec_stripe, rows, logical_rows, row_offset, b.st);
+    q35_expand_projection(b.q35_rec_stripe, output, w.q35_rec_row0, L.ssm_out.n_out, rows, b.st);
 }
 
 void Engine::q35_ple_project(int T, CardBuf& b, const CardW& w) {
@@ -982,6 +1001,15 @@ void Engine::q35_ple_project(int T, CardBuf& b, const CardW& w) {
         quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
         dense(w.ple_key, b.xq, b.ple_key, b, T);
         dense(w.ple_value, b.xq, b.ple_val, b, T);
+    }
+}
+
+void Engine::q35_head_project(int T, CardBuf& b, const CardW& w) {
+    if (env_flag("FNX_Q35_HEAD_CPU_ORDER")) {
+        q35_pack_cpu_order(b.mixed, b.q35_rec_q8k, N, T, b.st);
+        q35_project_cpu_order(w.out, b.q35_rec_q8k, b.head_logits, T, 1, 0, b.st);
+    } else {
+        dense(w.out, b.xq, b.head_logits, b, T);
     }
 }
 #endif
@@ -1196,7 +1224,11 @@ void Engine::enqueue(int T, bool dumps) {
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     each([&](int c, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_35B
+        q35_head_project(T, b, w);
+#else
         dense(w.out, b.xq, b.head_logits, b, T);
+#endif
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
     dd("result_norm", -1, cb_[0]->mixed, N);
@@ -1294,7 +1326,11 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
     }
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_35B
+        q35_head_project(T, b, w);
+#else
         dense(w.out, b.xq, b.head_logits, b, T);
+#endif
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
 }
@@ -1399,7 +1435,11 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
     }
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_35B
+        q35_head_project(T, b, w);
+#else
         dense(w.out, b.xq, b.head_logits, b, T);
+#endif
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
 }

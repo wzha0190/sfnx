@@ -43,6 +43,9 @@ void q35_qkvz_q8k(const DW&, const float* x, void* packed, float* out, int rows,
 void q35_project_cpu_order(const DW&, const void* packed, float* out, int rows, int logical_rows, int row_offset,
                            void* st);
 void q35_pack_cpu_order(const float* input, void* packed, int cols, int rows, void* st);
+void q35_recurrent_halves(const float* input, float* halves, const int* from, int local, int rows, void* st);
+void q35_pack_recurrent_halves(const float* halves, void* packed, int rows, void* st);
+void q35_expand_projection(const float* partial, float* output, int col0, int cols, int rows, void* st);
 size_t q35_hc_bf16_floats(int rows);
 void q35_ab_bf16(const float* weights, const float* x, float* out, int output, int rows, void* st, bool tiny = false);
 void q35_ab_cpu_order(const float* weights, const float* x, float* out, int output, int rows, bool tiny, void* st);

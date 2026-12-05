@@ -12,12 +12,14 @@ from gguf import GGUFReader, dequantize
 from q35_cpu_dot_replay import CpuDot
 from q35_cpu_gdn_replay import CpuAttention, CpuGdn, CpuGraph, CpuHc, CpuPle
 from q35_recurrent_trace_replay import ref_stages
+from refio import load, tokens
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "capture", "ggml_cpu", "graph_lib", "gdn_lib", "out"):
         p.add_argument(name, type=Path)
+    p.add_argument("--qsa-tap", type=Path, help="include the last logical QSA batch from the layer-3 CPU tap")
     a = p.parse_args()
     g = GGUFReader(a.model)
     t = {x.name: x for x in g.tensors}
@@ -125,6 +127,14 @@ def main():
     ple, tail = CpuPle(a.graph_lib)(scattered, embedding, t, ple_prefix, eps, history, keep_history=True)
     put("ple_out", ple)
     put("ple_tail", tail.T)
+    if a.qsa_tap:
+        sparse = load(a.qsa_tap)
+        q = sparse["indexer_q-3"].reshape(-1, 512)
+        kv = len(tokens(a.qsa_tap))
+        put("qsa_q", q)
+        put("qsa_key", sparse["indexer_k-3"].astype("f2").view("u1"))
+        put("qsa_scores", sparse["indexer_score-3"])
+        put("qsa_mask", (sparse["indexer_sel-3"].reshape(len(q), -1)[:, :kv] == 0).astype("u1"))
     offset = 0
     with (a.out.with_suffix(".bin")).open("xb") as blob, (a.out.with_suffix(".txt")).open("x") as manifest:
         for name, value in arrays.items():

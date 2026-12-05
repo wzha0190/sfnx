@@ -806,6 +806,17 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     c.q35_rec_q8k = env_flag("FNX_Q35_REC_Q8K");
     c.q35_qkvz_q8k = env_flag("FNX_Q35_QKVZ_Q8K");
     c.q35_qkvz_cpu_order = env_flag("FNX_Q35_QKVZ_CPU_ORDER");
+    const int rec_row1 = N * (c.dev + 1) / NCARD;
+    if (env_flag("FNX_Q35_REC_OUT_CPU_ORDER")) {
+        const auto& p = q35_plan.recurrent_out;
+        std::vector<int> from(p.source_width, -1);
+        for (size_t i = 0; i < p.local_at.size(); ++i) {
+            const int at = p.local_at[i];
+            from[p.source_blocks[at / p.block_width] * p.block_width + at % p.block_width] = int(i);
+        }
+        c.q35_rec_from = up.put<int>(from.data(), from.size() * sizeof(int));
+        c.q35_rec_row0 = N * c.dev / NCARD;
+    }
     if (c.q35_rec_q8k) {
         if (c.ssm_pack_cols != c.nv() * HS)
             throw std::runtime_error("35b: Q8_K recurrence requires complete original blocks");
@@ -848,7 +859,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
 #if FNX_35B
             w.qkvz = up.rows(L(l, "attn_qkv_gate.weight"), q35_plan.recurrent.qkvz);
             w.ab = up.q35_bf16_rows(L(l, "ssm_beta_alpha.weight"), q35_plan.recurrent.alpha_beta, N);
-            w.ssm_out = up.q35_cols(L(l, "ssm_out.weight"), q35_plan.recurrent_out);
+            const Tensor& ssm_out = L(l, "ssm_out.weight");
+            w.ssm_out = c.q35_rec_from ? up.rows(ssm_out, range(c.q35_rec_row0, rec_row1))
+                                       : up.q35_cols(ssm_out, q35_plan.recurrent_out);
 #else
             w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
             w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
@@ -1379,6 +1392,11 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         throw std::runtime_error("35b: CPU-order GDN requires CPU-order HC and full rollback states");
     if (env_flag("FNX_Q35_PLE_CPU_ORDER") && !env_flag("FNX_Q35_GDN_CPU_ORDER"))
         throw std::runtime_error("35b: CPU-order PLE requires CPU-order GDN");
+    if (env_flag("FNX_Q35_HEAD_CPU_ORDER") && !env_flag("FNX_Q35_HC_CPU_ORDER"))
+        throw std::runtime_error("35b: CPU-order head requires CPU-order HC");
+    if (env_flag("FNX_Q35_REC_OUT_CPU_ORDER") &&
+        (!env_flag("FNX_Q35_GDN_CPU_ORDER") || !env_flag("FNX_RING_F32")))
+        throw std::runtime_error("35b: CPU-order recurrent output requires CPU-order GDN and an F32 ring");
     if (env_flag("FNX_Q35_REC_Q8K") &&
         (&q35_split != &q35::whole_k_blocks || env_flag("FNX_Q35_RECURRENT_MMQ") ||
          env_flag("FNX_Q35_TRUNK_MMQ") || env_flag("FNX_Q35_PREFILL_MMQ")))

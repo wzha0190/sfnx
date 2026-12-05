@@ -180,6 +180,8 @@ struct CardW {
     bool q35_rec_q8k = false;
     bool q35_qkvz_q8k = false;
     bool q35_qkvz_cpu_order = false;
+    const int* q35_rec_from = nullptr;
+    int q35_rec_row0 = 0;
 #endif
     int nv() const { return (int) vheads.size(); }
     int conv_ch() const { return (2 * nk + nv()) * HS; }

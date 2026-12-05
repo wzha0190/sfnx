@@ -970,9 +970,16 @@ __device__ q35::Q8KExtremum q35_q8k_max(q35::Q8KExtremum a) {
     return a;
 }
 
-__global__ void k_q35_q8k_pack(const float* x, Q35Q8KBlock* packed) {
+template <bool Halves = false>
+__global__ void k_q35_q8k_pack(const float* x, Q35Q8KBlock* packed, int rows = 0) {
     const int j = threadIdx.x;
-    const float v = x[blockIdx.x * 256 + j];
+    size_t offset = size_t(blockIdx.x) * 256;
+    if constexpr (Halves) {
+        constexpr int half_blocks = N / 256;
+        const int row = blockIdx.x / (2 * half_blocks), block = blockIdx.x % (2 * half_blocks);
+        offset = (size_t(block / half_blocks) * rows + row) * N + block % half_blocks * 256;
+    }
+    const float v = x[offset + j];
     const auto local = q35_q8k_max({v, j});
     __shared__ q35::Q8KExtremum warps[8];
     __shared__ float inv;
@@ -999,6 +1006,39 @@ void q35_pack_cpu_order(const float* input, void* packed, int cols, int rows, vo
     k_q35_q8k_pack<<<rows * (cols / 256), 256, 0, static_cast<cudaStream_t>(st)>>>(
         input, static_cast<Q35Q8KBlock*>(packed));
     ck_launch("35b: CPU-order Q8_K pack");
+}
+
+__global__ void k_q35_recurrent_halves(const float* input, float* halves, const int* from, int local, int rows) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (i >= 2 * N) return;
+    const int col = from[i];
+    const size_t dest = (size_t(i / N) * rows + row) * N + i % N;
+    halves[dest] = col < 0 ? 0.f : input[size_t(row) * local + col];
+}
+
+void q35_recurrent_halves(const float* input, float* halves, const int* from, int local, int rows, void* st) {
+    k_q35_recurrent_halves<<<dim3(2 * N / 256, rows), 256, 0, static_cast<cudaStream_t>(st)>>>(
+        input, halves, from, local, rows);
+    ck_launch("35b: CPU-order recurrent gather");
+}
+
+void q35_pack_recurrent_halves(const float* halves, void* packed, int rows, void* st) {
+    k_q35_q8k_pack<true><<<rows * (2 * N / 256), 256, 0, static_cast<cudaStream_t>(st)>>>(
+        halves, static_cast<Q35Q8KBlock*>(packed), rows);
+    ck_launch("35b: CPU-order recurrent gather pack");
+}
+
+__global__ void k_q35_expand_projection(const float* partial, float* output, int col0, int cols) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (i >= N) return;
+    const int local = i - col0;
+    output[size_t(row) * N + i] = local < 0 || local >= cols ? 0.f : partial[size_t(row) * cols + local];
+}
+
+void q35_expand_projection(const float* partial, float* output, int col0, int cols, int rows, void* st) {
+    k_q35_expand_projection<<<dim3(N / 256, rows), 256, 0, static_cast<cudaStream_t>(st)>>>(
+        partial, output, col0, cols);
+    ck_launch("35b: CPU-order projection stripe");
 }
 
 // A subgroup combines the integer terms of one original weight block before

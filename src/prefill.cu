@@ -1313,7 +1313,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                                 p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
 #if FNX_35B
                     if (dump && l == 0) trace("gdn_out" + std::to_string(c), l, pos0[j], p.y32, nv * HS, c);
-                    if (p.q35_rec_q8k) {
+                    if (w.q35_rec_from) {
+                        for (int g = 0; g < ng; ++g) {
+                            const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
+                            q35_gdn_collect(rows, C, r0, b, w, L, p.y32 + size_t(r0) * nv * HS,
+                                            p.bo_a + size_t(r0) * N, (const unsigned*) (p.ctl + 3 + 2 * g));
+                        }
+                    } else if (p.q35_rec_q8k) {
                         q35_recurrent_q8k(L.ssm_out, p.y32, nv * HS, p.q35_rec_q8k, p.bo_a, C, s);
                     } else if (p.q35_mmq && C < 64) {
                         q35_mmq_project(L.ssm_out, p.y32, nv * HS, w.ssm_pack32, p.q35_mmq, p.bo_a, C, s);

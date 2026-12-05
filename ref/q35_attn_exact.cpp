@@ -12,6 +12,8 @@
 #include <cstring>
 #include <vector>
 
+#include "../src/q35_pool_top.hpp"
+
 namespace {
 constexpr int D = 256, NQ = 16, NK = 2, ROT = 64;
 constexpr int KV_TILE = 64;
@@ -268,7 +270,7 @@ extern "C" void q35_qsa_exact_select(int rows, int kv_rows, const float* query, 
     const int top = std::min(padded, IDX_BUDGET / IDX_POOL);
     const float scale = 1.0f / std::sqrt(float(IDX_WIDTH));
     std::vector<float> scores(padded);
-    std::vector<int> indices(padded);
+    std::vector<int> indices(top);
     for (int r = 0; r < rows; ++r) {
         const int pos = start + r, complete = (pos + 1) / IDX_POOL;
         uint8_t* mask = visible + size_t(r) * kv_rows;
@@ -289,9 +291,7 @@ extern "C" void q35_qsa_exact_select(int rows, int kv_rows, const float* query, 
             scores[p] = score;
         }
         std::fill(scores.begin() + complete, scores.end(), -INFINITY);
-        for (int p = 0; p < padded; ++p) indices[p] = p;
-        std::partial_sort(indices.begin(), indices.begin() + top, indices.end(),
-                          [&](int a, int b) { return scores[a] > scores[b]; });
+        fnx::q35::qsa_top_pools(scores.data(), padded, indices.data(), top);
         for (int j = 0; j < top; ++j)
             std::fill_n(mask + indices[j] * IDX_POOL, IDX_POOL, uint8_t(1));
     }
