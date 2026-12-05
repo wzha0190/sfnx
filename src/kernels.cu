@@ -960,11 +960,7 @@ void quantize_q8_1(const float* x, void* q, int n, int rows, void* st) {
 }
 
 #if FNX_35B
-struct Q35Q8KBlock {
-    float scale;
-    int8_t codes[256];
-    int16_t sums[16];
-};
+using Q35Q8KBlock = q35::Q8KBlock;
 static_assert(sizeof(Q35Q8KBlock) == Q35_Q8K_BLOCK_BYTES);
 
 __device__ q35::Q8KExtremum q35_q8k_max(q35::Q8KExtremum a) {
@@ -1113,10 +1109,14 @@ __global__ void k_q35_ab_bf16(const float* weights, const float* x, float* out, 
     if (!lane) out[(size_t) blockIdx.y * output + o] = p;
 }
 
-void q35_ab_bf16(const float* weights, const float* x, float* out, int output, int rows, void* st) {
+void q35_ab_bf16(const float* weights, const float* x, float* out, int output, int rows, void* st, bool tiny) {
     if (!weights || !x || !out || output < 2 || output > 2 * q35::value_capacity ||
         output % 2 || rows < 1 || rows > 512)
         throw std::runtime_error("35b: invalid BF16 beta/alpha dimensions");
+    if (env_flag("FNX_Q35_HC_CPU_ORDER")) {
+        q35_ab_cpu_order(weights, x, out, output, rows, tiny, st);
+        return;
+    }
     k_q35_ab_bf16<<<dim3((output + 7) / 8, rows), 256, 0, (cudaStream_t) st>>>(weights, x, out, output);
     ck_launch("35b BF16 beta/alpha");
 }
@@ -1194,9 +1194,13 @@ size_t q35_hc_bf16_floats(int rows) { return (size_t) rows * (D + LR); }
 
 void q35_hc_bf16(float* residual, const float* branch, const float* prev_inj, const float* norm,
                  const Q8S& down, const Q8S& up, float* inject, float* mixed, float* scratch,
-                 float eps, int rows, void* st) {
+                 float eps, int rows, void* st, bool tiny) {
     if (!down.bf16 || !up.bf16 || !scratch || (branch && !prev_inj) || rows < 1 || rows > 512)
         throw std::runtime_error("35b: invalid BF16 HC diagnostic shape");
+    if (env_flag("FNX_Q35_HC_CPU_ORDER")) {
+        q35_hc_read_cpu_order(residual, branch, prev_inj, norm, down, up, inject, mixed, scratch, eps, rows, tiny, st);
+        return;
+    }
     const auto s = (cudaStream_t) st;
     auto* lo = scratch + (size_t) rows * D;
     const int count = LR + (inject ? HC : 0);
@@ -2028,6 +2032,12 @@ __global__ void k_hc_write(float* R, const float* bo, const float* inj) {
 }
 }  // namespace
 void hc_write(float* R, const float* bo, const float* inj, int T, void* st) {
+#if FNX_35B
+    if (env_flag("FNX_Q35_HC_CPU_ORDER")) {
+        q35_hc_scatter_cpu_order(R, bo, inj, T, st);
+        return;
+    }
+#endif
     k_hc_write<<<dim3((D + 255) / 256, T), 256, 0, (cudaStream_t) st>>>(R, bo, inj);
     ck_launch("hc_write");
 }
@@ -2352,6 +2362,14 @@ void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* co
                 float* chw, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     const int ch = (2 * nk + nv) * HS;
+#if FNX_35B
+    if (env_flag("FNX_Q35_GDN_CPU_ORDER")) {
+        q35_gdn_prompt_cpu_order(qkvz, ab, hist, convw, dt, a, nw, S, ctl, nk, nv, vmap, C, eps, xc, y32, st);
+        k_gdn_pf_hist<<<(ch + 255) / 256, 256, 0, s>>>(qkvz, hist, ctl, ng, C, nk, nv);
+        ck_launch("35b: CPU-order GDN history");
+        return;
+    }
+#endif
     k_gdn_pf_conv<<<dim3(C, 2 * nk + nv), HS, 0, s>>>(qkvz, hist, convw, ctl, xc, nk, nv);
     k_gdn_pf_hist<<<(ch + 255) / 256, 256, 0, s>>>(qkvz, hist, ctl, ng, C, nk, nv);
     static const bool chunked = [] {

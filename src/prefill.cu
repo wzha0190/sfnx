@@ -514,7 +514,7 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
         throw std::runtime_error("35b: prefill HC needs BF16 down[/inject] and up");
     if (p.q35_hc_bf16_scratch) {
         q35_hc_bf16(R, bo, inj_prev, w_norm, w_down, w_up, w_inj ? inject : nullptr, mixed,
-                    p.q35_hc_bf16_scratch, eps, C, s);
+                    p.q35_hc_bf16_scratch, eps, C, s, C >= 2);
         k_f32_f16<<<grid_for((size_t) C * N), 256, 0, s>>>(mixed, (size_t) C * N, p.xh);
         ckc(cudaGetLastError(), "35b BF16 HC mixed to F16");
         return;
@@ -1295,7 +1295,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
 #endif
 #if FNX_35B
-                    if (env_flag("FNX_Q35_AB_BF16")) q35_ab_bf16(L.ab, p.mixed, p.ab, 2 * nv, C, s);
+                    if (env_flag("FNX_Q35_AB_BF16")) q35_ab_bf16(L.ab, p.mixed, p.ab, 2 * nv, C, s, C >= 2);
                     else
 #endif
                     pf_sgemm(p, L.ab, 2 * nv, N, p.mixed, C, p.ab, 2 * nv);

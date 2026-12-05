@@ -10,13 +10,6 @@
 
 namespace fnx::q35 {
 
-struct Q8KBlock {
-    float scale;
-    int8_t codes[256];
-    int16_t sums[16];
-};
-static_assert(sizeof(Q8KBlock) == 292);
-
 __device__ inline float weight_scale(const uint8_t* p) {
     return __half2float(__ushort_as_half(le16(p)));
 }

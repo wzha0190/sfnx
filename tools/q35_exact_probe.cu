@@ -3,6 +3,8 @@
 // ref/q35_exact_fixture.py, and the device glibc expf/log1pf ports with the host libm over all
 // 2^32 inputs. Build: nvcc -O3 -arch=sm_70 -fmad=false -std=c++17. Exit 0 only if all match.
 #include "../src/q35_cpu_attention.cuh"
+#include "../src/q35_cpu_gdn.cuh"
+#include "../src/q35_cpu_hc.cuh"
 #include "../src/q35_cpu_order.cuh"
 #include "../src/q35_glibc_math.hpp"
 
@@ -305,6 +307,57 @@ static int check_attention(const Fixture& f) {
     return fail;
 }
 
+static int check_hc(const Fixture& f) {
+    namespace q35 = fnx::q35;
+    size_t n;
+    const float eps = *f.get<float>("gdn_eps", n);
+    const float* residual = f.get<float>("hc_streams", n);
+    float* stream = up<float>(residual, n * sizeof(float)), *norm;
+    CK(cudaMalloc(&norm, n * sizeof(float)));
+    const float* branch = f.get<float>("hc_branch", n);
+    auto* db = up<float>(branch, n * sizeof(float));
+    const float* inject = f.get<float>("hc_inject", n);
+    auto* di = up<float>(inject, n * sizeof(float));
+    q35::hc_scatter_cpu_order<<<dim3(4, q35::hc_streams), 256>>>(stream, db, di);
+    const float* scatter_want = f.get<float>("hc_scattered", n);
+    int fail = compare("HC scatter", stream, scatter_want, n);
+    float *lo, *mixed;
+    CK(cudaMalloc(&lo, 4 * q35::hc_rank * sizeof(float)));
+    CK(cudaMalloc(&mixed, 4 * q35::hc_width * sizeof(float)));
+    for (const std::string label : {"vec", "tiny", "head"}) {
+        const std::string p = "hc_" + label + "_";
+        const bool head = label == "head", tiny = label == "tiny";
+        const int rows = tiny ? 4 : 1, outputs = q35::hc_rank + (head ? 0 : q35::hc_streams);
+        const float* gamma = f.get<float>(p + "norm", n);
+        auto* dg = up<float>(gamma, n * sizeof(float));
+        const uint16_t* down = f.get<uint16_t>(p + "down", n);
+        auto* dd = up<uint16_t>(down, n * sizeof(uint16_t));
+        const uint16_t* up_w = f.get<uint16_t>(p + "up", n);
+        auto* du = up<uint16_t>(up_w, n * sizeof(uint16_t));
+        q35::hc_norm_cpu_order<<<dim3(rows, q35::hc_streams), 256>>>(stream, dg, eps, norm);
+        const dim3 grid_down((outputs + 7) / 8, rows), grid_up(q35::hc_width / 8, rows);
+        if (tiny) {
+            q35::hc_down_cpu_order<true><<<grid_down, 256>>>(dd, norm, lo, di, outputs);
+            q35::hc_up_cpu_order<true><<<grid_up, 256>>>(du, norm, lo, mixed, head);
+        } else {
+            q35::hc_down_cpu_order<false><<<grid_down, 256>>>(dd, norm, lo, di, outputs);
+            q35::hc_up_cpu_order<false><<<grid_up, 256>>>(du, norm, lo, mixed, head);
+        }
+        CK(cudaGetLastError());
+        const float* want = f.get<float>(p + "mixed", n);
+        fail |= compare(("HC " + label).c_str(), mixed, want, n);
+        if (!head) {
+            const float* want_inj = f.get<float>(p + "inj", n);
+            fail |= compare(("HC inject " + label).c_str(), di, want_inj, n);
+        }
+        CK(cudaFree(dg));
+        CK(cudaFree(dd));
+        CK(cudaFree(du));
+    }
+    for (auto* p : {stream, norm, db, di, lo, mixed}) CK(cudaFree(p));
+    return fail;
+}
+
 int main(int argc, char** argv) {
     const bool kernels_only = argc == 3 && std::string(argv[2]) == "--kernels-only";
     if (argc != 2 && !kernels_only) {
@@ -317,7 +370,7 @@ int main(int argc, char** argv) {
     std::string stem = argv[1];
     if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, ".bin") == 0) stem.resize(stem.size() - 4);
     const Fixture f = load(stem);
-    int fail = check_attention(f);
+    int fail = check_attention(f) | check_hc(f);
     size_t n;
 
     // exhaustive transcendental ports, in 2^28 chunks
@@ -422,6 +475,39 @@ int main(int argc, char** argv) {
         CK(cudaGetLastError());
         fail |= compare("gdn output", out, f.get<float>("gdn_out", n), (size_t) rows * GZ);
         fail |= compare("gdn state", S, f.get<float>("gdn_state", n), (size_t) GV * GH * GH);
+
+        // The engine stores alpha before beta and the state transposed within each head.
+        std::vector<float> native_ab(size_t(rows) * 2 * GV);
+        for (int r = 0; r < rows; ++r) {
+            const float* src = ab + size_t(r) * 2 * GV;
+            float* dst = native_ab.data() + size_t(r) * 2 * GV;
+            std::copy_n(src + GV, GV, dst);
+            std::copy_n(src, GV, dst + GV);
+        }
+        CK(cudaMemcpy(dab, native_ab.data(), native_ab.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemset(S, 0, 4ull * GV * GH * GH));
+        float* hist;
+        CK(cudaMalloc(&hist, 6 * GC * sizeof(float)));
+        CK(cudaMemset(hist, 0, 6 * GC * sizeof(float)));
+        const int ctl[4] = {};
+        int map[GV];
+        for (int h = 0; h < GV; ++h) map[h] = h % GK;
+        const auto* dctl = up<int>(ctl, sizeof ctl);
+        const auto* dmap = up<int>(map, sizeof map);
+        namespace q35 = fnx::q35;
+        q35::gdn_conv_cpu_order<<<dim3(rows, 2 * GK + GV), GH>>>(
+            dqkvz, hist, dcv, dctl, GK, GV, eps, mixed);
+        q35::gdn_scan_cpu_order<<<dim3(GV, GH / 32), 32>>>(mixed, dab, ddt, dsa, S, dmap, GK, GV, rows, out);
+        q35::gdn_gate_cpu_order<<<dim3(rows, GV), GH>>>(dqkvz, dgm, GK, GV, eps, out);
+        CK(cudaGetLastError());
+        fail |= compare("native GDN output", out, f.get<float>("gdn_out", n), size_t(rows) * GZ);
+        const float* want = f.get<float>("gdn_state", n);
+        std::vector<float> transposed(n);
+        for (int h = 0; h < GV; ++h)
+            for (int j = 0; j < GH; ++j)
+                for (int i = 0; i < GH; ++i)
+                    transposed[(h * GH + i) * GH + j] = want[(h * GH + j) * GH + i];
+        fail |= compare("native GDN state", S, transposed.data(), n);
     }
     CK(cudaDeviceSynchronize());
     std::printf("%s\n", fail ? "EXACTNESS PROBE FAILED" : "all CPU-order kernels bit-exact on this device");

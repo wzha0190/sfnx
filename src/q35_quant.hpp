@@ -14,6 +14,13 @@ namespace fnx::q35 {
 
 Q35_QUANT_HD constexpr uint16_t le16(const uint8_t* p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
 
+struct Q8KBlock {
+    float scale;
+    int8_t codes[256];
+    int16_t sums[16];
+};
+static_assert(sizeof(Q8KBlock) == 292);
+
 // The Q8_K scale is based on the signed extremum, not just its magnitude.
 // Keep the original column for ties when merging results from different cards.
 struct Q8KExtremum {

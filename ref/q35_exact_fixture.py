@@ -10,7 +10,7 @@ import numpy as np
 from gguf import GGUFReader, dequantize
 
 from q35_cpu_dot_replay import CpuDot
-from q35_cpu_gdn_replay import CpuAttention, CpuGdn, CpuGraph
+from q35_cpu_gdn_replay import CpuAttention, CpuGdn, CpuGraph, CpuHc
 from q35_recurrent_trace_replay import ref_stages
 
 
@@ -94,6 +94,26 @@ def main():
         for name, data in (("q", q), ("k", k), ("v", v)):
             put(prefix + name, data)
         put(prefix + "out", attention(q, k, v, q_norm, k_norm, eps, base, scale))
+    hc = CpuHc(a.graph_lib)
+    streams = rng.standard_normal((4, 4, 2048), dtype="f4")
+    branch = rng.standard_normal((4, 2048), dtype="f4")
+    inject = rng.standard_normal((4, 4), dtype="f4")
+    put("hc_streams", streams)
+    put("hc_branch", branch)
+    put("hc_inject", inject * 4)
+    scattered = graph.scatter(streams, branch, inject)
+    put("hc_scattered", scattered)
+    for label, name, head, rows in (("vec", "blk.0.hc_attn", False, 1),
+                                     ("tiny", "blk.0.hc_attn", False, 4),
+                                     ("head", "output_hc", True, 1)):
+        prefix = f"hc_{label}_"
+        for key, suffix in (("norm", "_norm"), ("down", "_down" if head else "_down_inject"), ("up", "_up")):
+            w = t[name + suffix + ".weight"].data
+            put(prefix + key, w if key == "norm" else w.view("u1"))
+        mix, raw = hc(scattered[:rows], t, name, eps, head)
+        put(prefix + "mixed", mix)
+        if raw is not None:
+            put(prefix + "inj", raw * 4)
     offset = 0
     with (a.out.with_suffix(".bin")).open("xb") as blob, (a.out.with_suffix(".txt")).open("x") as manifest:
         for name, value in arrays.items():
