@@ -33,6 +33,37 @@ def terms(tensor, x, dot):
     return prod, offs, d[:, None] * half[None, :, :, 0], d[:, None] * half[None, :, :, 1]
 
 
+def sb_terms(tensor, x, dot):
+    """Integer products per 64-value sub-block pair, the repacked GEMM's FMA granularity."""
+    weights = tensor.data.reshape(len(tensor.data), -1, 144)
+    rows, blocks = len(x), x.shape[1] // 256
+    q = dot.q8k_rows(x)
+    qa = q[:, :, 4:260].view(np.int8).reshape(rows, blocks, 8, 32).astype("i4")
+    scales = weights[:, :, 4:16].astype("i4")
+    mul = np.concatenate((scales[:, :, :4] & 63,
+                          (scales[:, :, 8:] & 15) | ((scales[:, :, :4] >> 6) << 4)), axis=-1)
+    w = weights[:, :, 16:].reshape(len(weights), blocks, 4, 32)
+    w = np.stack((w & 15, w >> 4), axis=-2).reshape(len(weights), blocks, 8, 32).astype("i4")
+    per_group = np.einsum("cbgi,rbgi->rcbg", w * mul[..., None], qa)
+    offset = np.concatenate((scales[:, :, 4:8] & 63,
+                             (scales[:, :, 8:] >> 4) | ((scales[:, :, 4:8] >> 6) << 4)), axis=-1)
+    sums = q[:, :, 260:].copy().view("<i2").reshape(rows, blocks, 8, 2).sum(-1, dtype="i4")
+    mins = np.einsum("cbg,rbg->rcbg", offset, sums)
+    return (per_group.reshape(rows, len(weights), blocks, 4, 2).sum(-1),
+            mins.reshape(rows, len(weights), blocks, 4, 2).sum(-1))
+
+
+def reassociate_sb(terms, d, m, blocks):
+    psb, osb = terms
+    ps = np.zeros(psb.shape[:2], "f4")
+    ms = np.zeros_like(ps)
+    for i in blocks:
+        for j in range(psb.shape[3]):
+            ps = (psb[:, :, i, j].astype("f8") * d[:, :, i] + ps).astype("f4")
+            ms = (osb[:, :, i, j].astype("f8") * m[:, :, i] + ms).astype("f4")
+    return ps - ms
+
+
 def reassociate(p, o, d, m, blocks):
     ps = np.zeros(p.shape[:2], "f4")
     ms = np.zeros_like(ps)
@@ -70,7 +101,11 @@ def replay(model, trace, graph_lib, dot_lib):
             replay = np.concatenate([graph(w, x[i:i+n]) for i in range(0, len(x), n)])
             width[n] = {"vs_frozen": score(expected, replay), "vs_ordered_fma": score(full, replay),
                         "exact_values_vs_ordered_fma": int(np.count_nonzero(full == replay))}
-        result = {"graph_widths": width, "ordered_fma": score(expected, full),
+        grouped = reassociate_sb(sb_terms(w, x, dot), d, m, total)
+        for n in width:
+            replay = np.concatenate([graph(w, x[i:i+n]) for i in range(0, len(x), n)])
+            width[n]["exact_values_vs_sb_fma"] = int(np.count_nonzero(grouped == replay))
+        result = {"graph_widths": width, "ordered_fma": score(expected, full), "sb_fma": score(expected, grouped),
                   "ordinary_dot": score(expected, dot(w, x))}
         if name == "ssm_out":
             groups = [np.unique(shard_rows(c, (0, 12, 24, 32))[2] // 256) for c in range(3)]
