@@ -227,13 +227,16 @@ struct KvPages {
 
 #if FNX_35B
 inline int q35_score_stride(int ctx) { return (ctx / q35::idx_pool + 64) / 64 * 64; }
+inline size_t q35_attention_tile_floats(int rows, int heads, int ctx) {
+    return size_t(rows) * heads * (ctx + (ctx + 63) / 64 + 1);
+}
 void q35_rope_table(float* angles, int positions, float base);
 void q35_index_project(const LayerW&, const float* mixed, float* index, int rows, int logical_rows, void* st);
 void q35_attention_cpu_order(const LayerW&, float* index, float* qg, const float* k, const float* v,
                              uint16_t* ring, uint16_t* pooled, uint16_t* kc, uint16_t* vc, const KvPages& pg,
                              const int* ctl, float eps, Rope rope, const float* angles, int first_head, int heads,
                              int rows, int logical_rows, int row_offset, int ctx, float* scores,
-                             uint8_t* mask, float* parts, float* out, void* st);
+                             uint8_t* mask, float* parts, float* tiled, float* out, void* st);
 #endif
 #ifdef __CUDACC__
 __device__ __forceinline__ size_t kvp_row(const KvPages& g, int r) {

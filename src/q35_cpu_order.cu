@@ -242,7 +242,7 @@ void q35_attention_cpu_order(const LayerW& l, float* index, float* qg, const flo
                              uint16_t* ring, uint16_t* pooled, uint16_t* kc, uint16_t* vc, const KvPages& pg,
                              const int* ctl, float eps, Rope rope, const float* angles, int first_head, int heads,
                              int rows, int logical_rows, int row_offset, int ctx, float* scores,
-                             uint8_t* mask, float* parts, float* out, void* stream) {
+                             uint8_t* mask, float* parts, float* tiled, float* out, void* stream) {
     if (pg.q8 || pg.rows != KVP_POS || rope.scaled || !angles || rows < 1 || rows > 512 ||
         logical_rows < 1 || row_offset < 0 || (logical_rows > 1 && rows + row_offset > logical_rows) || first_head < 0 ||
         heads < 1 || first_head + heads > NQH)
@@ -271,6 +271,21 @@ void q35_attention_cpu_order(const LayerW& l, float* index, float* qg, const flo
         check_launch("35b: CPU-order parallel KV chunks");
         q35::attn_pages_merge<<<dim3(rows, heads), HD, 0, s>>>(qg, ctl, parts, heads, out);
         check_launch("35b: CPU-order KV merge");
+        return;
+    }
+    if (tiled && logical_rows >= q35::attn_tile) {
+        const int chunks = (ctx + q35::attn_tile - 1) / q35::attn_tile;
+        float* scales = tiled + size_t(rows) * heads * ctx;
+        float* normalizers = scales + size_t(rows) * heads * chunks;
+        q35::attn_pages_tile_scores<<<dim3(chunks, rows, heads), q35::attn_tile, 0, s>>>(
+            qg, keys, pg, ctl, first_head, heads, mask, ctx, tiled);
+        check_launch("35b: CPU-order parallel attention tiles");
+        q35::attn_pages_tile_weights<<<dim3(rows, heads), q35::attn_tile, 0, s>>>(
+            tiled, ctl, heads, mask, ctx, tiled, scales, normalizers);
+        check_launch("35b: CPU-order attention tile weights");
+        q35::attn_pages_tile_values<<<dim3(rows, heads), HD, 0, s>>>(
+            qg, values, pg, ctl, first_head, heads, ctx, tiled, scales, normalizers, out);
+        check_launch("35b: CPU-order attention tile values");
         return;
     }
     q35::attn_pages_cpu_order<<<dim3(rows, heads), HD, 0, s>>>(qg, keys, values, pg, ctl, first_head, heads,

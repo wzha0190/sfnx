@@ -1125,7 +1125,7 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         q35_attn_project_cpu_order(L, b.mixed, b.q35_rec_q8k, b.qsa_y, b.qg, b.k, b.v, T, logical_rows, row_offset, b.st);
         q35_attention_cpu_order(L, b.qsa_y, b.qg, b.k, b.v, qsa_ring, qsa_pooled, kc, vc, b.pg,
                                 ctl, m_.eps, rope_of(b.mrope), b.q35_angles, w.q0, w.nq, T, logical_rows, row_offset, max_ctx_,
-                                b.qsa_scores, b.q35_attn_mask, b.q35_attn_parts, b.att, b.st);
+                                b.qsa_scores, b.q35_attn_mask, b.q35_attn_parts, nullptr, b.att, b.st);
         q35_mixer_collect(T, logical_rows, row_offset, b, w, L, b.att, b.bo_a, (const unsigned*) (ctl + 1));
         return;
     }
@@ -1420,7 +1420,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                             b.k + size_t(r) * NKVH * HD, b.v + size_t(r) * NKVH * HD, LD.ring[l],
                             b.qsa_pooled[l], b.kc[l], b.vc[l], pg, LD.ctl, eps, rope_of(LD.mrope), b.q35_angles,
                             w.q0, w.nq, 1, 1, 0, max_ctx_, b.qsa_scores, b.q35_attn_mask, b.q35_attn_parts,
-                            b.att + size_t(r) * w.nq * HD, b.st);
+                            nullptr, b.att + size_t(r) * w.nq * HD, b.st);
                     }
                     const auto* tag = (const unsigned*) (b.ctl + 1);
                     q35_mixer_collect(T, 1, 0, b, w, L, b.att, b.bo_a, tag);
@@ -1549,7 +1549,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                             L, b.qsa_y + r * qsa_rows(), b.qg + r * w.nq * 2 * HD, b.k + r * NKVH * HD,
                             b.v + r * NKVH * HD, LD.ring[l], b.qsa_pooled[l], b.kc[l], b.vc[l], pg,
                             LD.ctl, eps, rope_of(LD.mrope), b.q35_angles, w.q0, w.nq, counts[(size_t) i], 1,
-                            0, max_ctx_, b.qsa_scores, b.q35_attn_mask, b.q35_attn_parts, b.att + r * w.nq * HD, b.st);
+                            0, max_ctx_, b.qsa_scores, b.q35_attn_mask, b.q35_attn_parts, nullptr, b.att + r * w.nq * HD, b.st);
                     }
                     const auto* tag = (const unsigned*) (b.ctl + 1);
                     q35_mixer_collect(T, 1, 0, b, w, L, b.att, b.bo_a, tag);

@@ -225,6 +225,94 @@ static __global__ void attn_pages_merge(const float* qg, const int* ctl, const f
     out[head * attn_dim + d] = __fmul_rn(__fmul_rn(value, inv), gate);
 }
 
+static __global__ void attn_pages_tile_scores(const float* qg, const __half* keys, KvPages pg, const int* ctl,
+                                              int first_head, int heads, const uint8_t* mask, int stride,
+                                              float* scores) {
+    const int col = blockIdx.x * attn_tile + threadIdx.x, row = blockIdx.y, h = blockIdx.z;
+    if (col >= stride || col > *ctl + row || !mask[size_t(row) * stride + col]) return;
+    const int kvh = (first_head + h) / (attn_heads / attn_kv_heads);
+    const size_t head = size_t(row) * heads + h;
+    const float* q = qg + head * 2 * attn_dim;
+    const __half* k = keys + kvp_row(pg, col) + kvh * attn_dim;
+    float dot = 0.f;
+    for (int d = 0; d < attn_dim; ++d) dot = __fmaf_rn(__half2float(k[d]), q[d], dot);
+    scores[head * stride + col] = __fadd_rn(__fmul_rn(dot, 1.f / 16.f), 0.f);
+}
+
+static __global__ void attn_pages_tile_weights(const float* scores, const int* ctl, int heads,
+                                               const uint8_t* mask, int stride, float* probabilities,
+                                               float* scales, float* normalizers) {
+    const int row = blockIdx.x, h = blockIdx.y, d = threadIdx.x, last = *ctl + row;
+    const size_t head = size_t(row) * heads + h;
+    const int tiles = (stride + attn_tile - 1) / attn_tile;
+    const uint8_t* visible = mask + size_t(row) * stride;
+    __shared__ float tile[attn_tile], peaks[2], max_seen, inv_scale;
+    float S = 0.f;
+    if (d == 0) max_seen = -INFINITY;
+    __syncthreads();
+    for (int col = 0; col <= last; col += attn_tile) {
+        const int j = col + d;
+        const float score = j <= last && visible[j] ? scores[head * stride + j] : -INFINITY;
+        float mx = score;
+        for (int k = 16; k; k /= 2) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, k));
+        if (d % 32 == 0) peaks[d / 32] = mx;
+        __syncthreads();
+        if (d == 0) {
+            mx = fmaxf(peaks[0], peaks[1]);
+            float scale = 1.f;
+            if (mx > max_seen) {
+                scale = cpu_attention_exp(__fsub_rn(max_seen, mx));
+                max_seen = mx;
+            }
+            inv_scale = mx == -INFINITY ? -1.f : scale;
+            scales[head * tiles + col / attn_tile] = inv_scale;
+        }
+        __syncthreads();
+        if (inv_scale >= 0.f) {
+            const float p = cpu_attention_vec_exp(__fsub_rn(score, max_seen));
+            tile[d] = p;
+            if (j < stride) probabilities[head * stride + j] = p;
+            __syncthreads();
+            if (d == 0) {
+                S = __fmul_rn(S, inv_scale);
+                double sum = 0.0;
+                for (int i = 0; i < attn_tile; i += 8) {
+                    const float a = __fadd_rn(tile[i], tile[i + 4]);
+                    const float b = __fadd_rn(tile[i + 1], tile[i + 5]);
+                    const float c = __fadd_rn(tile[i + 2], tile[i + 6]);
+                    const float e = __fadd_rn(tile[i + 3], tile[i + 7]);
+                    sum += double(__fadd_rn(__fadd_rn(a, c), __fadd_rn(b, e)));
+                }
+                S = float(double(S) + sum);
+            }
+        }
+        __syncthreads();
+    }
+    if (d == 0) normalizers[head] = S == 0.f ? 0.f : __fdiv_rn(1.f, S);
+}
+
+static __global__ void attn_pages_tile_values(const float* qg, const __half* values, KvPages pg, const int* ctl,
+                                              int first_head, int heads, int stride, const float* probabilities,
+                                              const float* scales, const float* normalizers, float* output) {
+    const int row = blockIdx.x, h = blockIdx.y, d = threadIdx.x, start = *ctl;
+    const int kvh = (first_head + h) / (attn_heads / attn_kv_heads);
+    const int total = start + gridDim.x, last = start + row, tiles = (stride + attn_tile - 1) / attn_tile;
+    const size_t head = size_t(row) * heads + h;
+    const float* weight = probabilities + head * stride;
+    float sum = 0.f;
+    for (int col = 0; col <= last; col += attn_tile) {
+        const float scale = scales[head * tiles + col / attn_tile];
+        if (scale < 0.f) continue;
+        sum = __fmul_rn(sum, scale);
+        for (int j = col; j < min(col + attn_tile, stride); ++j) {
+            const float v = j < total ? __half2float(values[kvp_row(pg, j) + kvh * attn_dim + d]) : 0.f;
+            sum = __fmaf_rn(v, weight[j], sum);
+        }
+    }
+    const float gate = cpu_sigmoid(qg[head * 2 * attn_dim + attn_dim + d]);
+    output[head * attn_dim + d] = __fmul_rn(__fmul_rn(sum, normalizers[head]), gate);
+}
+
 static __global__ void attn_pages_cpu_order(const float* qg, const __half* key, const __half* value,
                                             KvPages pg, const int* ctl, int first_head, int heads,
                                             int rows, int logical_rows, const uint8_t* mask, int mask_stride,
