@@ -341,6 +341,10 @@ struct Engine::Pf {
     void* ff_xq;                      // padded SwiGLU rows in original K-block coordinates
     void* q35_mmq = nullptr;
     void* q35_rec_q8k = nullptr;
+    void* q35_gather_pack = nullptr;
+    float* q35_gather_halves = nullptr;
+    float* q35_gather_stripe = nullptr;
+    float* q35_gather_shared = nullptr;
     float* q35_attn_scores = nullptr;
     uint8_t* q35_attn_mask = nullptr;
     float* q35_attn_tiles = nullptr;
@@ -612,6 +616,15 @@ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* 
     ckc(cudaGetLastError(), "ring");
 }
 
+#if FNX_35B
+void pf_q35_gather(Engine::Pf& p, int card, int rows, unsigned* err, cudaStream_t stream) {
+    // Each activation column has a single owner. Transfer the two sparse
+    // halves in F32 using the existing prompt copy-engine ring.
+    pf_ring(p, card, p.q35_gather_halves, rows, nullptr, err, stream);
+    pf_ring(p, card, p.q35_gather_halves + size_t(rows) * N, rows, nullptr, err, stream);
+}
+#endif
+
 // the attention partials to their heads' cards: block k of apart to card k (into its slot for this card), then wait
 // for the other cards' blocks of this card's heads. One receive set: a card's next exchange comes after a chunk sum that
 // needs every card past its merge
@@ -793,6 +806,14 @@ void Engine::prefill_alloc() {
         if (w.q35_rec_q8k)
             p->q35_rec_q8k = palloc<uint8_t>((size_t) pf_c_ *
                 ((w.q35_qkvz_q8k ? N : w.nv() * HS) / 256) * Q35_Q8K_BLOCK_BYTES);
+        if (w.q35_rec_from && env_flag("FNX_Q35_BULK_GATHER")) {
+            if (pf_c_ > q35_prompt_width)
+                throw std::runtime_error("35b: bulk CPU-order gathers require at most 512 prompt rows");
+            p->q35_gather_pack = palloc<uint8_t>(size_t(pf_c_) * (2 * N + q35::ff) / 256 * Q35_Q8K_BLOCK_BYTES);
+            p->q35_gather_halves = palloc<float>(size_t(pf_c_) * 2 * N);
+            p->q35_gather_stripe = palloc<float>(size_t(pf_c_) * (N / NCARD + 1));
+            p->q35_gather_shared = palloc<float>(size_t(pf_c_) * 3 * q35::ff);
+        }
         if (env_flag("FNX_Q35_HC_BF16"))
             p->q35_hc_bf16_scratch = palloc<float>(q35_hc_bf16_floats(pf_c_));
         if (b.q35_mmq_trunk || env_flag("FNX_Q35_PREFILL_MMQ")) {
@@ -885,6 +906,11 @@ void Engine::prefill_alloc() {
                 p->injak[k] = palloc<float>((size_t) pf_c_ * HC);
             }
             p->overlap = !p->ring_sm && env_int("FNX_PF_OVERLAP", 1) != 0;
+#if FNX_35B
+            // Bulk gathers and projected sums reuse the same receive slots.
+            // Keep that sequence on the chunk's compute stream.
+            if (p->q35_gather_halves) p->overlap = false;
+#endif
             if (p->overlap) {
                 ckc(cudaStreamCreateWithFlags(&p->ring_st, cudaStreamNonBlocking), "ring stream");
                 own_stream(p->ring_st);
@@ -1342,6 +1368,27 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
                 cudaStream_t s = b.st;
+#if FNX_35B
+                auto mixer_collect = [&](const float* input, bool attention) {
+                    const int columns = attention ? w.nq * HD : w.nv() * HS;
+                    if (!p.q35_gather_halves) {
+                        for (int g = 0; g < ng; ++g) {
+                            const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
+                            q35_mixer_collect(rows, logical_rows, row_offset + r0, b, w, L,
+                                              input + size_t(r0) * columns, p.bo_a + size_t(r0) * N,
+                                              (const unsigned*) (p.ctl + 3 + 2 * g));
+                        }
+                        return;
+                    }
+                    const DW& proj = attention ? L.wo : L.ssm_out;
+                    q35_activation_halves(input, p.q35_gather_halves, attention ? nullptr : w.q35_rec_from,
+                                          columns, w.q0 * HD, C, s);
+                    pf_q35_gather(p, c, C, b.ring.err, s);
+                    q35_pack_recurrent_halves(p.q35_gather_halves, p.q35_gather_pack, C, s);
+                    q35_project_cpu_order(proj, p.q35_gather_pack, p.q35_gather_stripe, C, logical_rows, row_offset, s);
+                    q35_expand_projection(p.q35_gather_stripe, p.bo_a, w.q35_rec_row0, proj.n_out, C, s);
+                };
+#endif
                 if (pending && p.overlap) ckc(cudaStreamWaitEvent(s, p.ev_rf[j], 0), "ffn sum");
                 bool apply = pending;
                 if (l == PLE_LAYER) {
@@ -1407,11 +1454,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
 #if FNX_35B
                     if (dump && l == 0) trace("gdn_out" + std::to_string(c), l, pos0[j], p.y32, nv * HS, c);
                     if (w.q35_rec_from) {
-                        for (int g = 0; g < ng; ++g) {
-                            const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
-                            q35_mixer_collect(rows, logical_rows, row_offset + r0, b, w, L, p.y32 + size_t(r0) * nv * HS,
-                                              p.bo_a + size_t(r0) * N, (const unsigned*) (p.ctl + 3 + 2 * g));
-                        }
+                        mixer_collect(p.y32, false);
                     } else if (p.q35_rec_q8k) {
                         q35_recurrent_q8k(L.ssm_out, p.y32, nv * HS, p.q35_rec_q8k, p.bo_a, C, s);
                     } else if (p.q35_mmq && C < 64) {
@@ -1435,11 +1478,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                                                 b.kc[l], b.vc[l], b.pg, p.ctl, eps, rope_of(b.mrope), b.q35_angles,
                                                 w.q0, w.nq, C, logical_rows, row_offset, max_ctx_,
                                                 p.q35_attn_scores, p.q35_attn_mask, nullptr, p.q35_attn_tiles, p.att, s);
-                        for (int g = 0; g < ng; ++g) {
-                            const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
-                            q35_mixer_collect(rows, logical_rows, row_offset + r0, b, w, L, p.att + size_t(r0) * w.nq * HD,
-                                              p.bo_a + size_t(r0) * N, (const unsigned*) (p.ctl + 3 + 2 * g));
-                        }
+                        mixer_collect(p.att, true);
                         return;
                     }
 #endif
@@ -1582,6 +1621,14 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                                 "save expert counts for the logical batch");
                     }
                     if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
+                    if (p.q35_gather_halves) {
+                        q35_ffn_gate_cpu_order(L, p.mixed, p.topi, counts, C, logical_rows, arithmetic.offset,
+                                               w.ff0, w.ff1, p.q35_gather_pack, p.q35_gather_halves, p.q35_gather_shared, s);
+                        pf_q35_gather(p, c, C, b.ring.err, s);
+                        q35_ffn_down_cpu_order(L, p.q35_gather_halves, p.q35_gather_shared, p.topi, p.topw, counts, p.logits,
+                                               C, logical_rows, arithmetic.offset, w.q35_rec_row0, p.q35_gather_pack, p.bo_f, s);
+                        return;
+                    }
                     for (int g = 0; g < ng; ++g) {
                         const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
                         q35_ffn_collect(rows, logical_rows, arithmetic.offset + r0, b, w, L,
