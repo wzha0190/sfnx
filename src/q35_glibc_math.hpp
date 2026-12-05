@@ -26,9 +26,13 @@ Q35_MATH_HD inline double u2d(uint64_t u) { double f; std::memcpy(&f, &u, 8); re
 #define Q35_FMA(a, b, c) __builtin_fma(a, b, c)
 #endif
 
-template <bool Contract = true>
-Q35_MATH_HD inline float expf(float x) {
-    constexpr uint64_t tab[32] = {
+// Runtime indexing a function-local constexpr array in nvcc puts 256
+// bytes on each thread's stack. Keep the immutable lookup in device memory.
+#if defined(__CUDA_ARCH__)
+inline __device__ const uint64_t exp2_data[32] = {
+#else
+inline constexpr uint64_t exp2_data[32] = {
+#endif
         0x3ff0000000000000, 0x3fefd9b0d3158574, 0x3fefb5586cf9890f, 0x3fef9301d0125b51,
         0x3fef72b83c7d517b, 0x3fef54873168b9aa, 0x3fef387a6e756238, 0x3fef1e9df51fdee1,
         0x3fef06fe0a31b715, 0x3feef1a7373aa9cb, 0x3feedea64c123422, 0x3feece086061892d,
@@ -37,7 +41,10 @@ Q35_MATH_HD inline float expf(float x) {
         0x3feeace5422aa0db, 0x3feeb737b0cdc5e5, 0x3feec49182a3f090, 0x3feed503b23e255d,
         0x3feee89f995ad3ad, 0x3feeff76f2fb5e47, 0x3fef199bdd85529c, 0x3fef3720dcef9069,
         0x3fef5818dcfba487, 0x3fef7c97337b9b5f, 0x3fefa4afa2a490da, 0x3fefd0765b6e4540,
-    };
+};
+
+template <bool Contract = true>
+Q35_MATH_HD inline float expf(float x) {
     constexpr double shift = 0x1.8p+52, invln2n = 0x1.71547652b82fep+0 * 32;
     constexpr double c0 = 0x1.c6af84b912394p-5 / 32 / 32 / 32, c1 = 0x1.ebfce50fac4f3p-3 / 32 / 32,
                      c2 = 0x1.62e42ff0c52d6p-1 / 32;
@@ -55,7 +62,7 @@ Q35_MATH_HD inline float expf(float x) {
     kd -= shift;
     // The FMA ifunc build contracts z - kd with the product above: r = fma(InvLn2N, x, -kd).
     const double r = Contract ? Q35_FMA(invln2n, xd, -kd) : z - kd;
-    uint64_t t = tab[ki % 32];
+    uint64_t t = exp2_data[ki % 32];
     t += ki << (52 - 5);
     const double s = u2d(t);
     double y;
