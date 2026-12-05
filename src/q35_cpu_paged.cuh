@@ -85,7 +85,7 @@ static __global__ void qsa_pages_scores(const float* projected, const __half* po
 }
 
 static __global__ void qsa_pages_mask(const float* scores, const int* ctl, int logical_rows,
-                                      int score_stride, int mask_stride, uint8_t* mask) {
+                                      int row_offset, int score_stride, int mask_stride, uint8_t* mask) {
     constexpr int top = idx_top / idx_pool;
     const int row = blockIdx.x, pos = *ctl + row;
     const int count = (pos + 1) / idx_pool;
@@ -95,7 +95,7 @@ static __global__ void qsa_pages_mask(const float* scores, const int* ctl, int l
         return;
     }
     if (threadIdx.x == 0) {
-        const int end = logical_rows == 1 ? pos + 1 : *ctl + logical_rows;
+        const int end = logical_rows == 1 ? pos + 1 : *ctl + logical_rows - row_offset;
         const int padded = (end / idx_pool + 64) / 64 * 64;
         int heap[top];
         qsa_top_pools(scores + size_t(row) * score_stride, padded, heap, top);
@@ -135,12 +135,12 @@ struct PagedCpuKV {
 
 static __global__ void attn_pages_cpu_order(const float* qg, const __half* key, const __half* value,
                                             KvPages pg, const int* ctl, int first_head, int heads,
-                                            int logical_rows, const uint8_t* mask, int mask_stride,
+                                            int rows, int logical_rows, const uint8_t* mask, int mask_stride,
                                             float* output) {
     constexpr int threads = 8, scale_divisor = 16;
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x, start = *ctl;
     const int kvh = (first_head + h) / (attn_heads / attn_kv_heads);
-    const int total = start + (logical_rows > 1 ? logical_rows : r + 1);
+    const int total = start + (logical_rows > 1 ? rows : r + 1);
     const int padded = (total + 255) / 256 * 256;
     const size_t qi = (size_t(r) * heads + h) * attn_dim;
     const float* q = qg + qi * 2;

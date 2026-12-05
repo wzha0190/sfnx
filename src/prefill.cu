@@ -510,13 +510,14 @@ void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x,
 }
 // the hyper-connection read for C rows (see hc.cuh for what it computes)
 void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
-                const uint16_t* w_inj, float eps, float* mixed, float* inject, int C, cudaStream_t s) {
+                 const uint16_t* w_inj, float eps, float* mixed, float* inject, int C, cudaStream_t s,
+                 [[maybe_unused]] int logical_rows = 0) {
 #if FNX_35B
     if (!w_down.bf16 || !w_up.bf16 || (w_inj && w_inj != w_down.bf16 + (size_t) LR * D))
         throw std::runtime_error("35b: prefill HC needs BF16 down[/inject] and up");
     if (p.q35_hc_bf16_scratch) {
         q35_hc_bf16(R, bo, inj_prev, w_norm, w_down, w_up, w_inj ? inject : nullptr, mixed,
-                    p.q35_hc_bf16_scratch, eps, C, s, C >= 2);
+                    p.q35_hc_bf16_scratch, eps, C, s, (logical_rows ? logical_rows : C) >= 2);
         k_f32_f16<<<grid_for((size_t) C * N), 256, 0, s>>>(mixed, (size_t) C * N, p.xh);
         ckc(cudaGetLastError(), "35b BF16 HC mixed to F16");
         return;
@@ -1015,9 +1016,38 @@ void Engine::prefill_draft(int C, int set) {
     }
 }
 
+#if FNX_35B
+void Engine::plan_prompt_arithmetic(const std::vector<int>& tokens) {
+    if (!cb_[0]->q35_prompt_counts || pf_c_ != q35_prompt_width || mtp_ ||
+        pos_ != 0 || !pending_.empty() || !rows_pending_.lanes.empty() ||
+        tokens.empty() || tokens.size() > size_t(max_ctx_))
+        throw std::runtime_error("35b: prompt planning needs an empty lane, 512-row batches and MTP off");
+    const auto images = lanes_[(size_t) cur_].images;
+    q35_prompt_lane_ = cur_;
+    q35_prompt_ids_ = tokens;
+    q35_prompt_end_ = int(tokens.size());
+    q35_planning_ = true;
+    try {
+        prefill(tokens);
+        reset();
+        set_images(images);
+    } catch (...) {
+        q35_planning_ = false;
+        q35_prompt_end_ = 0;
+        throw;
+    }
+    q35_planning_ = false;
+    q35_prompt_end_ = int(tokens.size());
+}
+#endif
+
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+#if FNX_35B
+    q35_check_prompt_tokens(tokens);
+    const bool planned = cur_ == q35_prompt_lane_ && pos_ < q35_prompt_end_;
+#endif
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);
@@ -1057,9 +1087,16 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     const size_t first = m_.ple_rows->mode() == PleRows::Mode::DISK ? std::min(per, chunk_rows) : per;
     auto chunks_of = [&](size_t i0, int half, size_t span) {
         std::vector<PfChunk> ch;
-        for (size_t i = i0; i < std::min(nt, i0 + span); i += chunk_rows) {
-            const size_t e = std::min(nt, i + chunk_rows);
+        for (size_t i = i0; i < std::min(nt, i0 + span) && (int) ch.size() < K;) {
+            size_t e = std::min(nt, i + chunk_rows);
+#if FNX_35B
+            if (planned) {
+                const size_t logical_end = (size_t(h0 + i) / q35_prompt_width + 1) * q35_prompt_width;
+                e = std::min(e, logical_end - h0);
+            }
+#endif
             ch.push_back({std::vector<int>(tokens.begin() + i, tokens.begin() + e), e < nt ? tokens[e] : after, half * K + (int) ch.size()});
+            i = e;
         }
         return ch;
     };
@@ -1097,15 +1134,21 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (host_timing)
         std::fprintf(stderr, "prefill host first pass: %zu rows, %.3f ms\n", std::min(nt, first),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - embed_begin).count());
-    for (size_t i = 0, k = 0, span = first, grown = 0; i < nt; i += span, span = grown, ++k) {
-        grown = std::min(per, 2 * span);
-        std::vector<PfChunk> next = chunks_of(i + span, (int) ((k + 1) & 1), grown);
-        prefill_pass(ch, staging, [&] { embed(i + span, next); });
-        size_t e = i;
+    for (size_t i = 0, k = 0, span = first; i < nt; ++k) {
+        size_t end = i;
+        for (const PfChunk& c : ch) end += c.tokens.size();
+        span = std::min(per, 2 * span);
+        std::vector<PfChunk> next = chunks_of(end, (int) ((k + 1) & 1), span);
+        prefill_pass(ch, staging, [&] { embed(end, next); });
+        size_t completed = i;
         for (const PfChunk& c : ch) {
-            e += c.tokens.size();
-            if (on_prefill_chunk) on_prefill_chunk((int) e);
+            completed += c.tokens.size();
+#if FNX_35B
+            if (q35_planning_) continue;
+#endif
+            if (on_prefill_chunk) on_prefill_chunk((int) completed);
         }
+        i = end;
         ch = std::move(next);
     }
 }
@@ -1257,6 +1300,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             use(j);
             // ---- attention half: the last layer's FFN sum (pending in bo_f) first
             const bool pending = l > 0;
+#if FNX_35B
+            const auto arithmetic = q35_prompt_arithmetic(pos0[j], C, true);
+            const int logical_rows = arithmetic.rows, row_offset = arithmetic.offset;
+#else
+            const int logical_rows = C;
+#endif
             each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
                 cudaStream_t s = b.st;
@@ -1269,8 +1318,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
 #if FNX_35B
                     if (env_flag("FNX_Q35_PLE_CPU_ORDER")) {
                         q35_pack_cpu_order(p.ple_emb, p.q35_rec_q8k, N, C, s);
-                        q35_project_cpu_order(w.ple_key, p.q35_rec_q8k, p.ple_key, C, C, 0, s);
-                        q35_project_cpu_order(w.ple_value, p.q35_rec_q8k, p.ple_val, C, C, 0, s);
+                        q35_project_cpu_order(w.ple_key, p.q35_rec_q8k, p.ple_key, C, logical_rows, row_offset, s);
+                        q35_project_cpu_order(w.ple_value, p.q35_rec_q8k, p.ple_val, C, logical_rows, row_offset, s);
                     } else if (p.q35_mmq && C < 64) {
                         q35_mmq_project(w.ple_key, p.ple_emb, N, nullptr, p.q35_mmq, p.ple_key, C, s);
                         q35_mmq_project(w.ple_value, p.ple_emb, N, nullptr, p.q35_mmq, p.ple_val, C, s);
@@ -1290,7 +1339,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     }
                 }
                 pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, p.mixed,
-                            p.inj_a, C, s);
+                            p.inj_a, C, s, logical_rows);
 #if FNX_35B
                 if (dump && c == 0) trace("attn_in", l, pos0[j], p.mixed, N);
 #endif
@@ -1299,15 +1348,18 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
 #if FNX_35B
                     // Pinned Volta uses int8 MMQ for dense batches below
                     // 64 rows, while long chunks use the FP16 path.
-                    if (w.q35_qkvz_q8k)
-                        q35_qkvz_q8k(L.qkvz, p.mixed, p.q35_rec_q8k, p.qkvz, C, s, w.q35_qkvz_cpu_order ? C : 0);
+                    if (w.q35_qkvz_cpu_order) {
+                        q35_pack_cpu_order(p.mixed, p.q35_rec_q8k, N, C, s);
+                        q35_project_cpu_order(L.qkvz, p.q35_rec_q8k, p.qkvz, C, logical_rows, row_offset, s);
+                    } else if (w.q35_qkvz_q8k)
+                        q35_qkvz_q8k(L.qkvz, p.mixed, p.q35_rec_q8k, p.qkvz, C, s);
                     else if (p.q35_mmq && C < 64) q35_mmq_project(L.qkvz, p.mixed, N, nullptr, p.q35_mmq, p.qkvz, C, s);
                     else pf_q35_xh(p, L.qkvz, C, p.qkvz, rs_qkvz, s);
 #else
                     pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
 #endif
 #if FNX_35B
-                    if (env_flag("FNX_Q35_AB_BF16")) q35_ab_bf16(L.ab, p.mixed, p.ab, 2 * nv, C, s, C >= 2);
+                    if (env_flag("FNX_Q35_AB_BF16")) q35_ab_bf16(L.ab, p.mixed, p.ab, 2 * nv, C, s, logical_rows >= 2);
                     else
 #endif
                     pf_sgemm(p, L.ab, 2 * nv, N, p.mixed, C, p.ab, 2 * nv);
@@ -1324,7 +1376,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (w.q35_rec_from) {
                         for (int g = 0; g < ng; ++g) {
                             const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
-                            q35_mixer_collect(rows, C, r0, b, w, L, p.y32 + size_t(r0) * nv * HS,
+                            q35_mixer_collect(rows, logical_rows, row_offset + r0, b, w, L, p.y32 + size_t(r0) * nv * HS,
                                               p.bo_a + size_t(r0) * N, (const unsigned*) (p.ctl + 3 + 2 * g));
                         }
                     } else if (p.q35_rec_q8k) {
@@ -1344,13 +1396,15 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 } else {
 #if FNX_35B
                     if (b.q35_angles) {
-                        q35_attn_project_cpu_order(L, p.mixed, p.q35_rec_q8k, p.yidx, p.qg, p.k, p.v, C, C, s);
+                        q35_attn_project_cpu_order(L, p.mixed, p.q35_rec_q8k, p.yidx, p.qg, p.k, p.v,
+                                                   C, logical_rows, row_offset, s);
                         q35_attention_cpu_order(L, p.yidx, p.qg, p.k, p.v, b.qsa_ring[l], b.qsa_pooled[l],
                                                 b.kc[l], b.vc[l], b.pg, p.ctl, eps, rope_of(b.mrope), b.q35_angles,
-                                                w.q0, w.nq, C, C, max_ctx_, p.q35_attn_scores, p.q35_attn_mask, p.att, s);
+                                                w.q0, w.nq, C, logical_rows, row_offset, max_ctx_,
+                                                p.q35_attn_scores, p.q35_attn_mask, p.att, s);
                         for (int g = 0; g < ng; ++g) {
                             const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
-                            q35_mixer_collect(rows, C, r0, b, w, L, p.att + size_t(r0) * w.nq * HD,
+                            q35_mixer_collect(rows, logical_rows, row_offset + r0, b, w, L, p.att + size_t(r0) * w.nq * HD,
                                               p.bo_a + size_t(r0) * N, (const unsigned*) (p.ctl + 3 + 2 * g));
                         }
                         return;
@@ -1457,6 +1511,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 continue;
             }
             // ---- FFN half
+#if FNX_35B
+            const auto arithmetic = q35_prompt_arithmetic(pos0[j], C, true);
+            const int logical_rows = arithmetic.rows;
+#else
+            const int logical_rows = C;
+#endif
             each([&]([[maybe_unused]] int c, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
                 cudaStream_t s = b.st;
@@ -1469,21 +1529,31 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     gu_e.ep = p.ep_gu + (size_t) l * NEXP, down_e.ep = p.ep_dn + (size_t) l * NEXP;
                     if (j == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
                 }
-                pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, s);
+                pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f,
+                            C, s, logical_rows);
 #if FNX_35B
                 if (dump && c == 0) trace("ffn_in", l, pos0[j], p.mixed, N);
                 if (b.q35_ffn_q8k) {
                     if (staging) throw std::runtime_error("35b: CPU-order FFN requires directly resident experts");
-                    q35_route_cpu_order(L.router, p.mixed, p.logits, p.topi, p.topw, C, true, s);
+                    q35_route_cpu_order(L.router, p.mixed, p.logits, p.topi, p.topw, C, logical_rows > 1, s);
                     if (dump && c == 0) trace("router", l, pos0[j], p.logits, NEXP + 1);
-                    ckc(cudaMemsetAsync(p.cnt, 0, NEXP * sizeof(int), s), "expert counts");
-                    k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
-                    ckc(cudaGetLastError(), "CPU-order expert counts");
+                    int* plan = q35_prompt_counts(b, arithmetic.batch, l);
+                    const int* counts = plan;
+                    if (!plan || q35_planning_) {
+                        ckc(cudaMemsetAsync(p.cnt, 0, NEXP * sizeof(int), s), "expert counts");
+                        k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
+                        ckc(cudaGetLastError(), "CPU-order expert counts");
+                        counts = p.cnt;
+                        if (q35_planning_)
+                            ckc(cudaMemcpyAsync(plan, p.cnt, NEXP * sizeof(int), cudaMemcpyDeviceToDevice, s),
+                                "save expert counts for the logical batch");
+                    }
                     if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                     for (int g = 0; g < ng; ++g) {
                         const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
-                        q35_ffn_collect(rows, C, r0, b, w, L, p.mixed + size_t(r0) * N, p.topi + r0 * TOPK,
-                                        p.topw + r0 * TOPK, p.cnt, p.logits + r0 * (NEXP + 1), p.bo_f + size_t(r0) * N,
+                        q35_ffn_collect(rows, logical_rows, arithmetic.offset + r0, b, w, L,
+                                        p.mixed + size_t(r0) * N, p.topi + r0 * TOPK,
+                                        p.topw + r0 * TOPK, counts, p.logits + r0 * (NEXP + 1), p.bo_f + size_t(r0) * N,
                                         (const unsigned*) (p.ctl + 3 + 2 * g));
                     }
                     return;

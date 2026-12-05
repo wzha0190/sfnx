@@ -1576,7 +1576,7 @@ int hc_prepare(float* scratch, int cap) {
 
 void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
              const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch, unsigned* err, int T, void* st,
-             void* q8, int16_t* q4k_sums) {
+             void* q8, int16_t* q4k_sums, [[maybe_unused]] bool cpu_tiny) {
     HcArgs a{R, bo, inj_prev, w_norm, w_down, w_up, w_inj, eps, mixed, inject, nullptr, nullptr, nullptr, nullptr, nullptr, err,
              (block_q8_1*) q8};
     a.part = scratch;
@@ -1585,7 +1585,7 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
     if (!w_down.bf16 || !w_up.bf16 || (w_inj && w_inj != w_down.bf16 + (size_t) LR * D))
         throw std::runtime_error("35b: HC needs BF16 down[/inject] and up");
     if (env_flag("FNX_Q35_HC_BF16")) {
-        q35_hc_bf16(R, bo, inj_prev, w_norm, w_down, w_up, w_inj ? inject : nullptr, mixed, scratch, eps, T, st);
+        q35_hc_bf16(R, bo, inj_prev, w_norm, w_down, w_up, w_inj ? inject : nullptr, mixed, scratch, eps, T, st, cpu_tiny);
         if (q8) quantize_q8_1(mixed, q8, N, T, st);
         return;
     }

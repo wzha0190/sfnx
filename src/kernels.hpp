@@ -48,7 +48,7 @@ void q35_activation_halves(const float* input, float* halves, const int* from, i
 void q35_pack_recurrent_halves(const float* halves, void* packed, int rows, void* st);
 void q35_expand_projection(const float* partial, float* output, int col0, int cols, int rows, void* st);
 void q35_route_cpu_order(const float* w, const float* x, float* logits, int* ids, float* top_weights,
-                         int rows, bool prompt, void* st);
+                         int rows, bool tiny, void* st);
 void q35_ffn_gate_cpu_order(const LayerW&, const float* mixed, const int* ids, const int* counts,
                             int rows, int logical_rows, int row_offset, int first, int last, void* packed,
                             float* halves, float* shared, void* st);
@@ -109,7 +109,7 @@ int hc_prepare(float* scratch, int cap = 0);
 int hc1_rows();   // FNX_HC1: windows of up to this many rows take the read's one-barrier form (read once; throws if bad)
 void hc_read(float* R, const float* bo_prev, const float* inj_prev, const float* w_norm, const Q8S& w_down,
              const Q8S& w_up, const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch, unsigned* err,
-             int T, void* st, void* q8 = nullptr, int16_t* q4k_sums = nullptr);
+             int T, void* st, void* q8 = nullptr, int16_t* q4k_sums = nullptr, bool cpu_tiny = false);
 // sets the barrier counter in an hc scratch so that it wraps after barriers_left more barriers (2 per read): a test
 // of the wrap (FNX_HC_BAR_WRAP)
 void hc_preset_barrier(float* scratch, unsigned barriers_left);
@@ -232,7 +232,8 @@ void q35_index_project(const LayerW&, const float* mixed, float* index, int rows
 void q35_attention_cpu_order(const LayerW&, float* index, float* qg, const float* k, const float* v,
                              uint16_t* ring, uint16_t* pooled, uint16_t* kc, uint16_t* vc, const KvPages& pg,
                              const int* ctl, float eps, Rope rope, const float* angles, int first_head, int heads,
-                             int rows, int logical_rows, int ctx, float* scores, uint8_t* mask, float* out, void* st);
+                             int rows, int logical_rows, int row_offset, int ctx, float* scores,
+                             uint8_t* mask, float* out, void* st);
 #endif
 #ifdef __CUDACC__
 __device__ __forceinline__ size_t kvp_row(const KvPages& g, int r) {

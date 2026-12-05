@@ -169,6 +169,9 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
         e.set_images(imgs);
         std::fprintf(stderr, "logits: %zu image(s)\n", imgs.size());
     }
+#if FNX_35B
+    if (fnx::env_flag("FNX_Q35_PROMPT_PLAN")) e.plan_prompt_arithmetic(feed);
+#endif
     // the prompt: its last window's last row is step 0. FNX_PREFILL=1: all but its last token through the batched path
     if (prefill) {
 #if FNX_35B

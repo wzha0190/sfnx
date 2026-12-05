@@ -142,11 +142,11 @@ void q35_ple_post_cpu_order(float* residual, const float* key, const float* valu
 }
 
 void q35_route_cpu_order(const float* w, const float* x, float* logits, int* ids, float* top_weights,
-                         int rows, bool prompt, void* stream) {
+                         int rows, bool tiny, void* stream) {
     constexpr int warps = 8;
     const dim3 grid((q35::experts + warps) / warps, rows);
     const auto s = static_cast<cudaStream_t>(stream);
-    if (prompt && rows > 1) q35::router_logits_cpu_order<true><<<grid, warps * 32, 0, s>>>(w, x, logits);
+    if (tiny) q35::router_logits_cpu_order<true><<<grid, warps * 32, 0, s>>>(w, x, logits);
     else q35::router_logits_cpu_order<false><<<grid, warps * 32, 0, s>>>(w, x, logits);
     check_launch("35b: CPU-order router logits");
     q35::route_cpu_order<<<rows, q35::experts, 0, s>>>(logits, ids, top_weights);
@@ -241,9 +241,10 @@ void q35_index_project(const LayerW& l, const float* mixed, float* index, int ro
 void q35_attention_cpu_order(const LayerW& l, float* index, float* qg, const float* k, const float* v,
                              uint16_t* ring, uint16_t* pooled, uint16_t* kc, uint16_t* vc, const KvPages& pg,
                              const int* ctl, float eps, Rope rope, const float* angles, int first_head, int heads,
-                             int rows, int logical_rows, int ctx, float* scores, uint8_t* mask, float* out, void* stream) {
+                             int rows, int logical_rows, int row_offset, int ctx, float* scores,
+                             uint8_t* mask, float* out, void* stream) {
     if (pg.q8 || pg.rows != KVP_POS || rope.scaled || !angles || rows < 1 || rows > 512 ||
-        logical_rows < 1 || (logical_rows > 1 && rows != logical_rows) || first_head < 0 ||
+        logical_rows < 1 || row_offset < 0 || (logical_rows > 1 && rows + row_offset > logical_rows) || first_head < 0 ||
         heads < 1 || first_head + heads > NQH)
         throw std::runtime_error("35b: CPU-order attention needs local F16 pages and unscaled rotary");
     const auto s = static_cast<cudaStream_t>(stream);
@@ -257,7 +258,7 @@ void q35_attention_cpu_order(const LayerW& l, float* index, float* qg, const flo
     check_launch("35b: CPU-order QSA scores");
     const auto err = cudaMemsetAsync(mask, 0, size_t(rows) * ctx, s);
     if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
-    q35::qsa_pages_mask<<<rows, 256, 0, s>>>(scores, ctl, logical_rows, stride, ctx, mask);
+    q35::qsa_pages_mask<<<rows, 256, 0, s>>>(scores, ctl, logical_rows, row_offset, stride, ctx, mask);
     check_launch("35b: CPU-order QSA mask");
     auto* keys = reinterpret_cast<__half*>(kc);
     auto* values = reinterpret_cast<__half*>(vc);
@@ -265,7 +266,7 @@ void q35_attention_cpu_order(const LayerW& l, float* index, float* qg, const flo
         qg, k, v, l.q_norm, l.k_norm, eps, angles, rope, ctl, keys, values, pg, heads);
     check_launch("35b: CPU-order attention append");
     q35::attn_pages_cpu_order<<<dim3(rows, heads), HD, 0, s>>>(qg, keys, values, pg, ctl, first_head, heads,
-                                                            logical_rows, mask, ctx, out);
+                                                            rows, logical_rows, mask, ctx, out);
     check_launch("35b: CPU-order attention");
 }
 

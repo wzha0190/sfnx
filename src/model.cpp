@@ -1413,6 +1413,10 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         throw std::runtime_error("35b: CPU-order FFN requires CPU-order recurrent output");
     if (env_flag("FNX_Q35_ATTN_CPU_ORDER") && !env_flag("FNX_Q35_REC_OUT_CPU_ORDER"))
         throw std::runtime_error("35b: CPU-order attention requires CPU-order recurrent output");
+    if (env_flag("FNX_Q35_PROMPT_PLAN") &&
+        (!env_flag("FNX_Q35_ATTN_CPU_ORDER") || !env_flag("FNX_Q35_FFN_CPU_ORDER") ||
+         !env_flag("FNX_Q35_PLE_CPU_ORDER") || !env_flag("FNX_Q35_HEAD_CPU_ORDER")))
+        throw std::runtime_error("35b: prompt arithmetic planning requires the complete CPU-order trunk");
     if (env_flag("FNX_Q35_REC_Q8K") &&
         (&q35_split != &q35::whole_k_blocks || env_flag("FNX_Q35_RECURRENT_MMQ") ||
          env_flag("FNX_Q35_TRUNK_MMQ") || env_flag("FNX_Q35_PREFILL_MMQ")))

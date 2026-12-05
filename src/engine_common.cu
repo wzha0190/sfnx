@@ -510,6 +510,9 @@ void Engine::load_state(const SeqState& s) {
 
 void Engine::reset() {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("reset: a window is not committed");
+#if FNX_35B
+    if (cur_ == q35_prompt_lane_) q35_prompt_end_ = 0;
+#endif
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];
@@ -671,6 +674,9 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("verify: the last window is not committed");
     if (T < 1 || T > MAXT) throw std::runtime_error("window: 1..MAXT tokens");
     if (pos_ + T > max_ctx_) throw std::runtime_error("window: context full");
+#if FNX_35B
+    q35_check_prompt_tokens(tokens);
+#endif
     arena_churn();
     ensure_pages(pos_ + T);
     const auto t0 = std::chrono::steady_clock::now();
@@ -712,12 +718,16 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.ev1, b.st), "event");
     };
-    if (dump) {
+    bool direct = bool(dump);
+#if FNX_35B
+    direct = direct || (cur_ == q35_prompt_lane_ && pos_ < q35_prompt_end_);
+#endif
+    if (direct) {
         // dumping waits on the cards between layers: the rows are there before anything runs
         if (late) ngram_rows_late(T, pos_, tok_at, (unsigned) h_.ctl[1]);
         each(upload);
-        dump_dev("R0", -1, cb_[0]->R, T, ROW_W);
-        enqueue(T, true);
+        if (dump) dump_dev("R0", -1, cb_[0]->R, T, ROW_W);
+        enqueue(T, bool(dump));
         each(download);
     } else {
         const std::vector<int> key = graph_key({cur_});

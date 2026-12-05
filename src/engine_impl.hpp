@@ -47,6 +47,7 @@ struct CardBuf {
     float* q35_ffn_shared = nullptr;
     float* q35_angles = nullptr;
     uint8_t* q35_attn_mask = nullptr;
+    int* q35_prompt_counts = nullptr;
     bool q35_mmq_trunk = false;
     void* ff_xq = nullptr;          // padded activation, reused by the shared expert after the routed ones
 #endif

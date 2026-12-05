@@ -207,6 +207,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b->q35_ffn_q8k = dalloc<uint8_t>(size_t(MAXT) * (2 * N + q35::ff) / 256 * Q35_Q8K_BLOCK_BYTES);
             b->q35_ffn_shared = dalloc<float>(size_t(MAXT) * 3 * q35::ff);
         }
+        if (env_flag("FNX_Q35_PROMPT_PLAN")) {
+            const size_t batches = (max_ctx + q35_prompt_width - 1) / q35_prompt_width;
+            b->q35_prompt_counts = dalloc<int>(batches * NL * NEXP);
+        }
         b->q35_mmq_trunk = env_flag("FNX_Q35_TRUNK_MMQ");
         if (b->q35_mmq_trunk || env_flag("FNX_Q35_RECURRENT_MMQ")) {
             const int cols = std::max({N, w.ssm_pack_cols, b->q35_mmq_trunk ? TOPK * w.ff_pack_cols : 0});
@@ -984,15 +988,40 @@ static const void* ssm_out_xq(CardBuf& b, const CardW& w, int T) {
 }
 
 #if FNX_35B
-void Engine::q35_gdn_input(int T, CardBuf& b, const LayerW& L) {
-    if (b.q35_qkvz_q8k)
-        q35_qkvz_q8k(L.qkvz, b.mixed, b.q35_rec_q8k, b.qkvz, T, b.st, b.q35_qkvz_cpu_order ? 1 : 0);
+Engine::PromptArithmetic Engine::q35_prompt_arithmetic(int first, int rows, bool prefill) const {
+    if (cur_ != q35_prompt_lane_ || first >= q35_prompt_end_) return {prefill ? rows : 1, 0, -1};
+    const int offset = first % q35_prompt_width;
+    const int logical = std::min(q35_prompt_width, q35_prompt_end_ - (first - offset));
+    if (offset + rows > logical)
+        throw std::runtime_error("35b: launch crosses a planned logical prompt boundary");
+    return {logical, offset, first / q35_prompt_width};
+}
+
+void Engine::q35_check_prompt_tokens(const std::vector<int>& tokens) const {
+    if (cur_ != q35_prompt_lane_ || pos_ >= q35_prompt_end_) return;
+    if (tokens.size() > size_t(q35_prompt_end_ - pos_) ||
+        !std::equal(tokens.begin(), tokens.end(), q35_prompt_ids_.begin() + pos_))
+        throw std::runtime_error("35b: prompt tokens differ from the active arithmetic plan");
+}
+
+int* Engine::q35_prompt_counts(const CardBuf& b, int batch, int layer) const {
+    if (batch < 0 || layer == NL - 1) return nullptr;
+    return b.q35_prompt_counts + (size_t(batch) * NL + layer) * NEXP;
+}
+
+void Engine::q35_gdn_input(int T, CardBuf& b, const LayerW& L, int logical_rows, int row_offset) {
+    if (b.q35_qkvz_cpu_order) {
+        q35_pack_cpu_order(b.mixed, b.q35_rec_q8k, N, T, b.st);
+        q35_project_cpu_order(L.qkvz, b.q35_rec_q8k, b.qkvz, T, logical_rows, row_offset, b.st);
+    } else if (b.q35_qkvz_q8k)
+        q35_qkvz_q8k(L.qkvz, b.mixed, b.q35_rec_q8k, b.qkvz, T, b.st);
     else if (b.q35_mmq) q35_mmq_project(L.qkvz, b.mixed, N, nullptr, b.q35_mmq, b.qkvz, T, b.st);
     else dense(L.qkvz, b.xq, b.qkvz, b, T);
 }
 
-void Engine::q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L) {
-    if (w.q35_rec_from) q35_mixer_collect(T, 1, 0, b, w, L, b.q35_rec_out, b.bo_a, (const unsigned*) (b.ctl + 1));
+void Engine::q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L, int logical_rows, int row_offset) {
+    if (w.q35_rec_from)
+        q35_mixer_collect(T, logical_rows, row_offset, b, w, L, b.q35_rec_out, b.bo_a, (const unsigned*) (b.ctl + 1));
     else if (b.q35_rec_q8k) q35_recurrent_q8k(L.ssm_out, b.q35_rec_out, w.nv() * HS, b.q35_rec_q8k, b.bo_a, T, b.st);
     else if (b.q35_mmq) q35_mmq_project(L.ssm_out, b.q35_rec_out, w.nv() * HS, w.ssm_pack32, b.q35_mmq, b.bo_a, T, b.st);
     else dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
@@ -1015,11 +1044,11 @@ void Engine::q35_mixer_collect(int rows, int logical_rows, int row_offset, CardB
 }
 
 void Engine::q35_attn_project_cpu_order(const LayerW& L, const float* mixed, void* packed, float* index,
-                                        float* qg, float* k, float* v, int rows, int logical_rows, void* st) {
+                                        float* qg, float* k, float* v, int rows, int logical_rows, int row_offset, void* st) {
     q35_pack_cpu_order(mixed, packed, N, rows, st);
-    q35_project_cpu_order(L.wq, packed, qg, rows, logical_rows, 0, st);
-    q35_project_cpu_order(L.wk, packed, k, rows, logical_rows, 0, st);
-    q35_project_cpu_order(L.wv, packed, v, rows, logical_rows, 0, st);
+    q35_project_cpu_order(L.wq, packed, qg, rows, logical_rows, row_offset, st);
+    q35_project_cpu_order(L.wk, packed, k, rows, logical_rows, row_offset, st);
+    q35_project_cpu_order(L.wv, packed, v, rows, logical_rows, row_offset, st);
     q35_index_project(L, mixed, index, rows, logical_rows, st);
 }
 
@@ -1036,11 +1065,11 @@ void Engine::q35_ffn_collect(int rows, int logical_rows, int row_offset, CardBuf
                            logical_rows, row_offset, w.q35_rec_row0, b.q35_ffn_q8k, output, b.st);
 }
 
-void Engine::q35_ple_project(int T, CardBuf& b, const CardW& w) {
+void Engine::q35_ple_project(int T, CardBuf& b, const CardW& w, int logical_rows, int row_offset) {
     if (env_flag("FNX_Q35_PLE_CPU_ORDER")) {
         q35_pack_cpu_order(b.ple_emb, b.q35_rec_q8k, N, T, b.st);
-        q35_project_cpu_order(w.ple_key, b.q35_rec_q8k, b.ple_key, T, 1, 0, b.st);
-        q35_project_cpu_order(w.ple_value, b.q35_rec_q8k, b.ple_val, T, 1, 0, b.st);
+        q35_project_cpu_order(w.ple_key, b.q35_rec_q8k, b.ple_key, T, logical_rows, row_offset, b.st);
+        q35_project_cpu_order(w.ple_value, b.q35_rec_q8k, b.ple_val, T, logical_rows, row_offset, b.st);
     } else if (b.q35_mmq_trunk) {
         q35_mmq_project(w.ple_key, b.ple_emb, N, nullptr, b.q35_mmq, b.ple_key, T, b.st);
         q35_mmq_project(w.ple_value, b.ple_emb, N, nullptr, b.q35_mmq, b.ple_val, T, b.st);
@@ -1087,14 +1116,15 @@ void Engine::attn_project(int T, CardBuf& b, const LayerW& L, bool fuse) {
 // an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
+                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, [[maybe_unused]] int logical_rows,
+                       [[maybe_unused]] int row_offset) {
 #if FNX_35B
     if (b.q35_angles && L.wo.n_out < N) {
-        q35_attn_project_cpu_order(L, b.mixed, b.q35_rec_q8k, b.qsa_y, b.qg, b.k, b.v, T, 1, b.st);
+        q35_attn_project_cpu_order(L, b.mixed, b.q35_rec_q8k, b.qsa_y, b.qg, b.k, b.v, T, logical_rows, row_offset, b.st);
         q35_attention_cpu_order(L, b.qsa_y, b.qg, b.k, b.v, qsa_ring, qsa_pooled, kc, vc, b.pg,
-                                ctl, m_.eps, rope_of(b.mrope), b.q35_angles, w.q0, w.nq, T, 1, max_ctx_,
+                                ctl, m_.eps, rope_of(b.mrope), b.q35_angles, w.q0, w.nq, T, logical_rows, row_offset, max_ctx_,
                                 b.qsa_scores, b.q35_attn_mask, b.att, b.st);
-        q35_mixer_collect(T, 1, 0, b, w, L, b.att, b.bo_a, (const unsigned*) (ctl + 1));
+        q35_mixer_collect(T, logical_rows, row_offset, b, w, L, b.att, b.bo_a, (const unsigned*) (ctl + 1));
         return;
     }
 #endif
@@ -1112,17 +1142,19 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
 // the FFN half: the hc read with the attention half's write folded in, the shared expert (in the router's and the
 // routed gate|up's launches on Q4_K layers, else on the second stream beside the router), the routing and the routed
 // experts, the weighted sum across the cards into b.bo_f
-void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl) {
+void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl,
+                      int logical_rows, [[maybe_unused]] int row_offset, [[maybe_unused]] int prompt_batch) {
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
     int16_t* const q4k_sums = L.gu_e.type == T_Q4_K ? b.q4k_sums : nullptr;
     hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err,
-            T, b.st, b.xq, q4k_sums);
+            T, b.st, b.xq, q4k_sums, logical_rows > 1);
 #if FNX_35B
     if (L.down_e.ep) throw std::runtime_error("35b: expert decode needs direct VRAM residency");
     if (b.q35_ffn_q8k && L.down_e.n_out < N) {
         const auto* tag = (const unsigned*) (ctl + 1);
-        q35_route_cpu_order(L.router, b.mixed, b.logits, b.topi, b.topw, T, false, b.st);
-        q35_ffn_collect(T, 1, 0, b, w, L, b.mixed, b.topi, b.topw, nullptr, b.logits, b.bo_f, tag);
+        const auto* counts = q35_prompt_counts(b, prompt_batch, int(&L - w.L.data()));
+        q35_route_cpu_order(L.router, b.mixed, b.logits, b.topi, b.topw, T, logical_rows > 1, b.st);
+        q35_ffn_collect(T, logical_rows, row_offset, b, w, L, b.mixed, b.topi, b.topw, counts, b.logits, b.bo_f, tag);
         ring_sum(b.ring, b.bo_f, T, tag, call, b.st);
         return;
     }
@@ -1203,6 +1235,12 @@ void Engine::enqueue(int T, bool dumps) {
         if (dumps) dump_dev(name, layer, p, T, n);
     };
     const bool late = ngram_late();
+#if FNX_35B
+    const auto arithmetic = q35_prompt_arithmetic(pos_, T, false);
+    const int logical_rows = arithmetic.rows, row_offset = arithmetic.offset, prompt_batch = arithmetic.batch;
+#else
+    constexpr int logical_rows = 1, row_offset = 0, prompt_batch = -1;
+#endif
     for (int l = 0; l < NL; ++l) {
         const bool pending = l > 0;
         // ---- attention half
@@ -1217,7 +1255,7 @@ void Engine::enqueue(int T, bool dumps) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
 #if FNX_35B
-                q35_ple_project(T, b, w);
+                q35_ple_project(T, b, w, logical_rows, row_offset);
 #else
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
@@ -1227,7 +1265,7 @@ void Engine::enqueue(int T, bool dumps) {
                          b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D);
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
-                    b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+                    b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq, nullptr, logical_rows > 1);
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 float* rec_out = nullptr;
@@ -1239,13 +1277,13 @@ void Engine::enqueue(int T, bool dumps) {
                     ck(cudaEventRecord(b.fork, b.st), "fork");
                     ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
 #if FNX_35B
-                    if (env_flag("FNX_Q35_AB_BF16")) q35_ab_bf16(L.ab, b.mixed, b.ab, 2 * nv, T, b.st2);
+                    if (env_flag("FNX_Q35_AB_BF16")) q35_ab_bf16(L.ab, b.mixed, b.ab, 2 * nv, T, b.st2, logical_rows > 1);
                     else
 #endif
                     gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st2);
                     ck(cudaEventRecord(b.join, b.st2), "join");
 #if FNX_35B
-                    q35_gdn_input(T, b, L);
+                    q35_gdn_input(T, b, L, logical_rows, row_offset);
 #else
                     dense(L.qkvz, b.xq, b.qkvz, b, T);
 #endif
@@ -1254,12 +1292,13 @@ void Engine::enqueue(int T, bool dumps) {
                 gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
                          b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, rec_out, bench_first_snapshot_, compact_snapshots_);
 #if FNX_35B
-                q35_gdn_output(T, b, w, L);
+                q35_gdn_output(T, b, w, L, logical_rows, row_offset);
 #else
                 dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
 #endif
             } else {
-                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
+                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l,
+                          logical_rows, row_offset);
             }
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
@@ -1270,7 +1309,10 @@ void Engine::enqueue(int T, bool dumps) {
         if (dumps && l == 3) {
             // All cards have already enqueued the attention ring. Copying
             // any one shard before then would wait for an unsent peer.
-            dd("qsa_qg", l, cb_[0]->qg, NQH * 2 * HD);
+            if (cb_[0]->q35_angles) {
+                for (int c = 0; c < NCARD; ++c)
+                    dump_dev("qsa_qg_card" + std::to_string(c), l, cb_[c]->qg, T, m_.cards[c].nq * 2 * HD, c);
+            } else dd("qsa_qg", l, cb_[0]->qg, NQH * 2 * HD);
             dd("qsa_k", l, cb_[0]->k, NKVH * HD);
             dd("qsa_v", l, cb_[0]->v, NKVH * HD);
             for (int c = 0; c < NCARD; ++c)
@@ -1278,7 +1320,12 @@ void Engine::enqueue(int T, bool dumps) {
         }
 #endif
         // ---- FFN half
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int, CardBuf& b, const CardW& w) {
+            // Only the terminal row is consumed at the vocabulary head;
+            // ggml selects it before the last FFN.
+            if (l == NL - 1) ffn_half(T, call, b, w, w.L[l], b.R, b.ctl);
+            else ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, logical_rows, row_offset, prompt_batch);
+        });
         ++call;
         dd("ffn_mixed", l, cb_[0]->mixed, N);
         dd("ffn_out", l, cb_[0]->bo_f, N);
@@ -1361,7 +1408,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             } else {
 #if FNX_35B
                 if (b.q35_angles) {
-                    q35_attn_project_cpu_order(L, b.mixed, b.q35_rec_q8k, b.qsa_y, b.qg, b.k, b.v, T, 1, b.st);
+                    q35_attn_project_cpu_order(L, b.mixed, b.q35_rec_q8k, b.qsa_y, b.qg, b.k, b.v, T, 1, 0, b.st);
                     for (int r = 0; r < T; ++r) {
                         const LaneDev& LD = b.lanes[(size_t) lanes[r]];
                         KvPages pg = b.pg;
@@ -1370,7 +1417,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                             L, b.qsa_y + size_t(r) * qsa_rows(), b.qg + size_t(r) * w.nq * 2 * HD,
                             b.k + size_t(r) * NKVH * HD, b.v + size_t(r) * NKVH * HD, LD.ring[l],
                             b.qsa_pooled[l], b.kc[l], b.vc[l], pg, LD.ctl, eps, rope_of(LD.mrope), b.q35_angles,
-                            w.q0, w.nq, 1, 1, max_ctx_, b.qsa_scores, b.q35_attn_mask,
+                            w.q0, w.nq, 1, 1, 0, max_ctx_, b.qsa_scores, b.q35_attn_mask,
                             b.att + size_t(r) * w.nq * HD, b.st);
                     }
                     const auto* tag = (const unsigned*) (b.ctl + 1);
@@ -1490,7 +1537,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             } else {
 #if FNX_35B
                 if (b.q35_angles) {
-                    q35_attn_project_cpu_order(L, b.mixed, b.q35_rec_q8k, b.qsa_y, b.qg, b.k, b.v, T, 1, b.st);
+                    q35_attn_project_cpu_order(L, b.mixed, b.q35_rec_q8k, b.qsa_y, b.qg, b.k, b.v, T, 1, 0, b.st);
                     for (int i = 0; i < nl; ++i) {
                         const LaneDev& LD = b.lanes[(size_t) lanes[i]];
                         KvPages pg = b.pg;
@@ -1500,7 +1547,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                             L, b.qsa_y + r * qsa_rows(), b.qg + r * w.nq * 2 * HD, b.k + r * NKVH * HD,
                             b.v + r * NKVH * HD, LD.ring[l], b.qsa_pooled[l], b.kc[l], b.vc[l], pg,
                             LD.ctl, eps, rope_of(LD.mrope), b.q35_angles, w.q0, w.nq, counts[(size_t) i], 1,
-                            max_ctx_, b.qsa_scores, b.q35_attn_mask, b.att + r * w.nq * HD, b.st);
+                            0, max_ctx_, b.qsa_scores, b.q35_attn_mask, b.att + r * w.nq * HD, b.st);
                     }
                     const auto* tag = (const unsigned*) (b.ctl + 1);
                     q35_mixer_collect(T, 1, 0, b, w, L, b.att, b.bo_a, tag);

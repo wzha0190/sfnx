@@ -70,6 +70,11 @@ public:
     // logits); the caller puts the prompt's last token through a window for its next token. With the draft layer
     // attached it reads the rows too, each paired with the token after it (`after`: the one after the last row)
     void prefill(const std::vector<int>& tokens, int after = -1);
+#if FNX_35B
+    // Compute the prompt's noncausal Q6_K dispatch metadata on an empty
+    // lane, then clear all working state before the caller ingests tokens.
+    void plan_prompt_arithmetic(const std::vector<int>& tokens);
+#endif
     std::function<void(int)> on_prefill_chunk;   // after each chunk of prefill(): the rows read so far
     // images. Token ids at or above IMAGE_TOK are image cells: the caller gives each picture's cells ids made from its
     // hash, so a prefix match tells pictures apart. The PLE n-grams read them as the model's image token
@@ -341,22 +346,33 @@ private:
     void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);
     bool gdn_project_fused(int T, int nv, CardBuf& b, const LayerW& L);
 #if FNX_35B
-    void q35_gdn_input(int T, CardBuf& b, const LayerW& L);
-    void q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L);
-    void q35_ple_project(int T, CardBuf& b, const CardW& w);
+    struct PromptArithmetic {
+        int rows, offset, batch;
+    };
+    static constexpr int q35_prompt_width = 512;
+    int q35_prompt_end_ = 0, q35_prompt_lane_ = -1;
+    bool q35_planning_ = false;
+    std::vector<int> q35_prompt_ids_;
+    void q35_check_prompt_tokens(const std::vector<int>& tokens) const;
+    PromptArithmetic q35_prompt_arithmetic(int first, int rows, bool prefill) const;
+    int* q35_prompt_counts(const CardBuf& b, int batch, int layer) const;
+    void q35_gdn_input(int T, CardBuf& b, const LayerW& L, int logical_rows = 1, int row_offset = 0);
+    void q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L, int logical_rows = 1, int row_offset = 0);
+    void q35_ple_project(int T, CardBuf& b, const CardW& w, int logical_rows = 1, int row_offset = 0);
     void q35_head_project(int T, CardBuf& b, const CardW& w);
     void q35_mixer_collect(int rows, int logical_rows, int row_offset, CardBuf& b, const CardW& w, const LayerW& L,
                            const float* input, float* output, const unsigned* tag);
     void q35_attn_project_cpu_order(const LayerW& L, const float* mixed, void* packed, float* index,
-                                    float* qg, float* k, float* v, int rows, int logical_rows, void* st);
+                                    float* qg, float* k, float* v, int rows, int logical_rows, int row_offset, void* st);
     void q35_ffn_collect(int rows, int logical_rows, int row_offset, CardBuf& b, const CardW& w, const LayerW& L,
                          const float* mixed, const int* ids, const float* weights, const int* counts,
                          const float* logits, float* output, const unsigned* tag);
 #endif
     void attn_project(int T, CardBuf& b, const LayerW& L, bool fuse);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
-    void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl);
+                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, int logical_rows = 1, int row_offset = 0);
+    void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl,
+                  int logical_rows = 1, int row_offset = 0, int prompt_batch = -1);
 #if FNX_27B
     // the 27B's window (s27_engine.cu): the layers and head over T rows, one sequence's or a batched window's (lanes),
     // with the recurrent core each kind runs
