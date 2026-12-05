@@ -111,7 +111,9 @@ int main(int argc, char** argv) {
             mp.split_mode = LLAMA_SPLIT_MODE_LAYER;
             if (const char* mode = std::getenv("FNX_LOGREF_GPU_SPLIT")) {
                 if (std::strcmp(mode, "none") == 0) mp.split_mode = LLAMA_SPLIT_MODE_NONE;
-                else if (std::strcmp(mode, "layer") != 0) throw std::runtime_error("FNX_LOGREF_GPU_SPLIT: none or layer");
+                // llama.cpp's experimental tensor parallelism; it requires Flash Attention and F16 K/V
+                else if (std::strcmp(mode, "tensor") == 0) mp.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+                else if (std::strcmp(mode, "layer") != 0) throw std::runtime_error("FNX_LOGREF_GPU_SPLIT: none, layer or tensor");
             }
         }
         llama_model* model = llama_model_load_from_file(argv[1], mp);
@@ -139,6 +141,7 @@ int main(int argc, char** argv) {
             cp.type_k = cp.type_v = GGML_TYPE_Q8_0;
             cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         }
+        if (gpu && mp.split_mode == LLAMA_SPLIT_MODE_TENSOR) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         llama_context* ctx = llama_init_from_model(model, cp);
         if (!ctx) return 1;
         std::FILE* out = std::fopen(argv[4], "wb");
