@@ -104,8 +104,10 @@ Args parse_args(int argc, char** argv) {
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
 #if FNX_35B
     if (a.gguf.empty()) throw std::runtime_error("35b: --native is required");
-    if (!a.mtp_dir.empty() || !a.draft_vocab.empty() || a.K != 0 || a.lookup != 0 || a.vision)
-        throw std::runtime_error("35b: only text with MTP/lookup off is implemented");
+    if (!a.mtp_dir.empty() || !a.draft_vocab.empty() || a.K != 0 || a.lookup != 0)
+        throw std::runtime_error("35b: serving requires MTP and prompt lookup off");
+    if (a.vision && !fnx::env_flag("FNX_Q35_IMAGE_BATCH_PLE"))
+        throw std::runtime_error("35b: --vision requires FNX_Q35_IMAGE_BATCH_PLE=1");
     (void) fnx::batch_drafts();   // refuses a request to use MTP before reading the file
 #else
     if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
