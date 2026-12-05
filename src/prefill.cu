@@ -1022,14 +1022,24 @@ void Engine::prefill_draft(int C, int set) {
 #if FNX_35B
 void Engine::plan_prompt_arithmetic(const std::vector<int>& tokens) {
     if (!cb_[0]->q35_prompt_counts || pf_c_ != q35_prompt_width ||
-        pos_ != 0 || !pending_.empty() || !rows_pending_.lanes.empty() ||
+        !pending_.empty() || !rows_pending_.lanes.empty() ||
         tokens.empty() || tokens.size() > size_t(max_ctx_))
-        throw std::runtime_error("35b: prompt planning needs an empty lane and 512-row batches");
+        throw std::runtime_error("35b: prompt planning needs committed state and 512-row batches");
     const auto images = lanes_[(size_t) cur_].images;
-    if (images.empty() && q35_text_plan_ready_ && tokens == q35_prompt_ids_) {
+    if (pos_ > 0 && (size_t(pos_) >= tokens.size() ||
+                     !std::equal(history_.begin(), history_.end(), tokens.begin())))
+        throw std::runtime_error("35b: retained prefix does not match the prompt plan");
+    const bool same_text = images.empty() && q35_text_plan_ready_;
+    const bool active = cur_ == q35_prompt_lane_ && q35_prompt_end_ > pos_;
+    if ((same_text || (pos_ > 0 && active)) && tokens == q35_prompt_ids_) {
         q35_prompt_lane_ = cur_;
         q35_prompt_end_ = int(tokens.size());
-        std::fprintf(stderr, "35b: reused expert counts for %zu prompt tokens\n", tokens.size());
+        return;
+    }
+    // Cached prefix rows keep the arithmetic of their original execution.
+    // A changed prompt needs new counts; don't replay or invalidate its cache.
+    if (pos_ > 0) {
+        if (cur_ == q35_prompt_lane_) q35_prompt_end_ = 0;
         return;
     }
     const auto started = std::chrono::steady_clock::now();
@@ -1038,19 +1048,15 @@ void Engine::plan_prompt_arithmetic(const std::vector<int>& tokens) {
     q35_prompt_ids_ = tokens;
     q35_prompt_end_ = int(tokens.size());
     q35_planning_ = true;
-    const Mtp* draft = mtp_;
-    mtp_ = nullptr;   // only the trunk's expert counts survive this pass
     try {
         prefill(tokens);
         reset();
         set_images(images);
     } catch (...) {
-        mtp_ = draft;
         q35_planning_ = false;
-        q35_prompt_end_ = 0;
+        reset();
         throw;
     }
-    mtp_ = draft;
     q35_planning_ = false;
     q35_prompt_end_ = int(tokens.size());
     q35_text_plan_ready_ = images.empty();
@@ -1061,11 +1067,13 @@ void Engine::plan_prompt_arithmetic(const std::vector<int>& tokens) {
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
-    if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+    bool draft = mtp_ != nullptr;
 #if FNX_35B
+    draft = draft && !q35_planning_;
     q35_check_prompt_tokens(tokens);
     const bool planned = cur_ == q35_prompt_lane_ && pos_ < q35_prompt_end_;
 #endif
+    if (draft && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);
@@ -1162,7 +1170,10 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         for (const PfChunk& c : ch) {
             completed += c.tokens.size();
 #if FNX_35B
-            if (q35_planning_) continue;
+            if (q35_planning_) {
+                if (on_prefill_chunk) on_prefill_chunk(0);
+                continue;
+            }
 #endif
             if (on_prefill_chunk) on_prefill_chunk((int) completed);
         }
@@ -1172,6 +1183,10 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
 }
 
 void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between) {
+    bool draft = mtp_ != nullptr;
+#if FNX_35B
+    draft = draft && !q35_planning_;
+#endif
     const auto t_pass = std::chrono::steady_clock::now();
     const int nk = (int) chunks.size();
     int rows = 0;
@@ -1310,7 +1325,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
 #else
         pf_dense(p, w.L[l].wo.s, N, w.nq * HD, p.att, rows, p.boak[j], N, b.st);
 #endif
-        if (l < NL - 1 || mtp_) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows);   // the last layer's sum: unused
+        if (l < NL - 1 || draft) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows);   // the last layer's sum: unused
     };
     for (int l = 0; l < NL; ++l) {
         if (staging && l + 1 < NL - 1) stage_in(l + 1);   // the last layer runs no experts
@@ -1501,7 +1516,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     }
                 }
             });
-            if (l == NL - 1 && !mtp_) continue;   // the last layer's FFN half changes no state
+            if (l == NL - 1 && !draft) continue;   // the last layer's FFN half changes no state
             each([&](int c, CardBuf& b, const CardW&, Pf& p) {
                 if (p.ring_sm) ring_sum(p.ring, p.bo_a, C, (const unsigned*) (p.ctl + 1), 2 * l, b.st);
                 else if (p.overlap) {
@@ -1514,7 +1529,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             });
         }
         if (is_attn(l)) each([&](int c, CardBuf& b, const CardW& w, Pf& p) { finish_att(c, b, w, p, l); });   // the last chunk
-        if (l == NL - 1 && !mtp_) continue;
+        if (l == NL - 1 && !draft) continue;
         for (int j = 0; j < nk; ++j) {
             use(j);
             each([&](int, CardBuf& b, const CardW&, Pf& p) {
@@ -1655,7 +1670,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // Start 35B with the same native draft math in prompt catch-up and decode.
     // This is a correctness control, not yet the batched MTP prefill path.
     static const bool draft8 = FNX_35B || env_flag("FNX_PF_DRAFT8");
-    if (mtp_ && !draft8)
+    if (draft && !draft8)
         for (int j = 0; j < nk; ++j) {
             use(j);
             embed_token(chunks[(size_t) j].after, pos0[(size_t) j] + C, pf_after_[set]);
@@ -1696,7 +1711,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     if (between_err) std::rethrow_exception(between_err);
     if (err) throw std::runtime_error("prefill: ring error " + std::to_string(err));
     const auto t_main = std::chrono::steady_clock::now();
-    if (mtp_ && draft8)
+    if (draft && draft8)
         for (int j = 0; j < nk; ++j) {
             use(j);
             const std::vector<int>& tokens = chunks[(size_t) j].tokens;

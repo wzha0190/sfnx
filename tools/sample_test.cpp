@@ -52,7 +52,6 @@ int main(int argc, char** argv) {
     fnx::Session sess(e, 4, FNX_35B ? 0 : 7, eos);
 #if FNX_35B
     if (prompt.empty()) { std::fprintf(stderr, "sample_test: empty prompt\n"); return 2; }
-    if (fnx::env_flag("FNX_Q35_PROMPT_PLAN")) e.plan_prompt_arithmetic(prompt);
     fnx::GenStats init_stats;
     sess.read(prompt, init_stats);
     const auto base = e.save_state(true);
@@ -130,6 +129,9 @@ int main(int argc, char** argv) {
         freq[mode].assign(n, {});
         double ms = 0;
         long toks = 0;
+#if FNX_35B
+        long offered = 0, accepted = 0;
+#endif
         for (int k = 0; k < seeds; ++k) {
 #if FNX_35B
             e.load_state(*base);
@@ -142,13 +144,27 @@ int main(int argc, char** argv) {
             for (int p = pos; p < n; ++p) ++freq[mode][p][ENDED];
             ms += st.decode_ms;
             toks += st.generated;
+#if FNX_35B
+            offered += st.drafts_offered;
+            accepted += st.drafts_accepted;
+#endif
             // the next run starts from scratch: a prompt the engine's history no longer matches
             e.reset();
         }
         std::printf("%s: %d runs, %.1f tok/s\n", mode == 0 ? "speculative" : "plain", seeds, toks * 1000.0 / ms);
+#if FNX_35B
+        std::printf("%s: %ld drafts accepted of %ld offered\n", mode == 0 ? "speculative" : "plain", accepted, offered);
+        if (mode == 0 && (offered == 0 || accepted == 0 || accepted == offered)) {
+            std::fprintf(stderr, "35b sample_test: did not exercise both acceptance and rejection\n");
+            return 1;
+        }
+#endif
     }
     bool ok = true;
     int compared = 0;
+#if FNX_35B
+    bool varied = false;
+#endif
     for (int p = 0; p < n; ++p) {
         if (freq[0][p].size() == 1 && freq[1][p].size() == 1 && freq[0][p].count(ENDED) && freq[1][p].count(ENDED)) continue;
         ++compared;
@@ -161,6 +177,14 @@ int main(int argc, char** argv) {
         long tot[2] = {0, 0};
         for (int mode = 0; mode < 2; ++mode)
             for (auto& kv : freq[mode][p]) tot[mode] += kv.second;
+#if FNX_35B
+        const auto populated = [](const auto& outcomes) {
+            return std::count_if(outcomes.begin(), outcomes.end(), [](const auto& entry) {
+                return entry.first != ENDED && entry.second >= 5;
+            });
+        };
+        varied = varied || (populated(freq[0][p]) >= 2 && populated(freq[1][p]) >= 2);
+#endif
         auto add = [&](double a, double b) {   // a 2 x k contingency table's cell pair
             const double ra = (double) tot[0] / (tot[0] + tot[1]), rb = 1.0 - ra, c = a + b;
             if (c <= 0) return;
@@ -190,6 +214,12 @@ int main(int argc, char** argv) {
         std::printf("MISMATCH: no position compared (every run of both modes ended at once)\n");
         return 1;
     }
+#if FNX_35B
+    if (!varied) {
+        std::fprintf(stderr, "35b sample_test: no position had multiple sampled tokens in both modes\n");
+        return 1;
+    }
+#endif
     std::printf("%s (%d of %d positions reached by a run, each compared)\n",
                 ok ? "the speculative sampler matches plain sampling at every position (p >= 0.001)" : "MISMATCH", compared, n);
     return ok ? 0 : 1;

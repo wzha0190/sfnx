@@ -223,6 +223,22 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     live_.used = ++cache_->clock;
     st.prompt_tokens = n;
     st.reused = (int) at;
+#if FNX_35B
+    if (env_flag("FNX_Q35_PROMPT_PLAN")) {
+        // Lookahead does not commit any reusable prompt cells. It still
+        // yields at prefill boundaries so cancellation and other lanes run.
+        e_.on_prefill_chunk = [&](int) {
+            if (progress) progress((int) at, n);
+        };
+        try {
+            e_.plan_prompt_arithmetic(prompt);
+        } catch (...) {
+            e_.on_prefill_chunk = nullptr;
+            throw;
+        }
+        e_.on_prefill_chunk = nullptr;
+    }
+#endif
     // the rest, with a checkpoint at the prompt's last message boundary and at keep=N; a prompt read from the start
     // also leaves its first message (the system prompt, with the tools) parked as a conversation of its own
     std::vector<size_t> cps;

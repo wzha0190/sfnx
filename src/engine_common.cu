@@ -823,6 +823,15 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         for (int q = 0; q < r; ++q)
             if (lanes[q] == lanes[r]) throw std::runtime_error("step: a lane twice in one window");
     }
+#if FNX_35B
+    // The server admits each lane's last prompt token alone. Use its planned
+    // prompt arithmetic before switching to batched width-one continuation.
+    if (T == 1 && lanes[0] == cur_ && cur_ == q35_prompt_lane_ && pos_ < q35_prompt_end_) {
+        auto result = verify(tokens);
+        commit(1);
+        return result;
+    }
+#endif
     arena_churn();
     const auto t0 = std::chrono::steady_clock::now();
     // the current lane's scalars to its slot, so every lane reads from lanes_

@@ -72,7 +72,7 @@ public:
     void prefill(const std::vector<int>& tokens, int after = -1);
 #if FNX_35B
     // Compute the prompt's noncausal Q6_K dispatch metadata on an empty
-    // lane, then clear all working state before the caller ingests tokens.
+    // lane. A retained prefix can resume an existing plan for the same prompt.
     void plan_prompt_arithmetic(const std::vector<int>& tokens);
 #endif
     std::function<void(int)> on_prefill_chunk;   // after each chunk of prefill(): the rows read so far

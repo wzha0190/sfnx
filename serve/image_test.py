@@ -4,7 +4,7 @@ logo) in the same place of an identical conversation is not mistaken for the fir
 a picture request and two text requests at once (the batch path). Each answer is checked for words only the right
 picture gives. Exits non-zero on any failure.
 
-    image_test.py [BASE_URL]        (default http://127.0.0.1:8095/v1)"""
+    image_test.py [BASE_URL] [MODEL]        (default http://127.0.0.1:8095/v1)"""
 import base64
 import json
 import os
@@ -14,6 +14,7 @@ import time
 import urllib.request
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8095/v1"
+MODEL = sys.argv[2] if len(sys.argv) > 2 else "x"
 HERE = os.path.dirname(os.path.abspath(__file__))
 failures = []
 
@@ -24,7 +25,7 @@ def picture(name):
 
 
 def chat(messages, max_tokens=120):
-    body = {"model": "x", "messages": messages, "max_tokens": max_tokens, "temperature": 0,
+    body = {"model": MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": 0,
             "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(BASE + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     t0 = time.monotonic()
@@ -50,6 +51,13 @@ a2, u2, s2 = chat(first + [{"role": "assistant", "content": a1},
 check(f"second turn ({s2:.1f} s)", a2, ["headdress", "nemes", "headcloth", "head cloth"])
 a3, u3, s3 = chat([{"role": "user", "content": [picture("cat.png"), {"type": "text", "text": ask}]}])
 check(f"another picture, same place ({s3:.1f} s)", a3, ["cat", "Cat", "kitten"])
+image_prefix = u1["prompt_tokens"] - 64  # The template and the question take fewer than 64 tokens.
+second_cached = u2.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+other_cached = u3.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+print(f"cached prompt tokens: second turn {second_cached}, different picture {other_cached}")
+if image_prefix <= 0 or not other_cached < image_prefix <= second_cached:
+    failures.append("image cache coverage")
+    print("FAIL image cache: the second turn must reuse the image, and a different picture must not")
 if any(w in a3.lower() for w in ("egypt", "pharaoh", "statue")):
     failures.append("another picture: the first picture's answer")
     print("FAIL another picture: answered about the first picture")

@@ -82,7 +82,7 @@ def main():
                     raise TimeoutError(f"{a.backend} not ready within 120s")
                 time.sleep(1)
             if vision:
-                test = [str(work / "serve/image_test.py"), f"http://127.0.0.1:{PORT}/v1"]
+                test = [str(work / "serve/image_test.py"), f"http://127.0.0.1:{PORT}/v1", ALIAS]
             else:
                 test = [str(work / "ref/q35_api_hot.py"), "sfnx" if native else "llama",
                         str(a.stage / "q35-tokenizer"), str(a.evidence / f"{a.backend}.api.json"),
