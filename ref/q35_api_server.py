@@ -54,6 +54,7 @@ def main():
                              "--spec", "0", "--lookup", "0", "--conversation-cache-mib", "1024" if vision else "0"],
                        model_name=ALIAS, parallel=3 if vision else 2, api_monitor=False, repeat_stop_tokens=0)
         if vision:
+            options["args"].append("--vision")
             options["vision"] = dict(exe="bin/sfnx-vision", mmproj=str(a.projector), model=str(a.model), threads=8)
         with config.open("x") as f:
             json.dump(options, f)
