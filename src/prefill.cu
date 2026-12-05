@@ -1451,7 +1451,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     q35_route_cpu_order(L.router, p.mixed, p.logits, p.topi, p.topw, C, true, s);
                     if (dump && c == 0) trace("router", l, pos0[j], p.logits, NEXP + 1);
                     ckc(cudaMemsetAsync(p.cnt, 0, NEXP * sizeof(int), s), "expert counts");
-                    route_count(p.topi, P, p.cnt, s);
+                    k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
+                    ckc(cudaGetLastError(), "CPU-order expert counts");
                     if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                     for (int g = 0; g < ng; ++g) {
                         const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
