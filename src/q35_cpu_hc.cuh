@@ -117,6 +117,44 @@ static __global__ void hc_up_cpu_order(const uint16_t* weight, const float* x, c
 }
 
 template <bool Tiny>
+static __global__ void hc_up_gates(const uint16_t* weight, const float* low, float* gate, int rows) {
+    constexpr int lanes = Tiny ? 8 : 32, tile_rows = Tiny ? 4 : 1;
+    const int o = (blockIdx.x * blockDim.x + threadIdx.x) / lanes;
+    const int lane = threadIdx.x % lanes, r0 = blockIdx.y * tile_rows;
+    const unsigned mask = Tiny ? 0xffu << ((threadIdx.x % 32) / lanes * lanes) : 0xffffffffu;
+    const auto* w = weight + size_t(o) * hc_rank;
+    float dot[tile_rows] = {};
+    for (int i = lane; i < hc_rank; i += lanes) {
+        const float a = bf_value(w[i]);
+#pragma unroll
+        for (int j = 0; j < tile_rows; ++j) {
+            const int row = r0 + j;
+            if (row < rows) dot[j] = __fmaf_rn(a, bf_round(low[size_t(row) * hc_rank + i]), dot[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < tile_rows; ++j) {
+        if (r0 + j >= rows) break;
+        float v = dot[j];
+        for (int off = lanes / 2; off; off /= 2)
+            v = __fadd_rn(v, __shfl_xor_sync(mask, v, off, lanes));
+        if (lane == 0) gate[size_t(r0 + j) * hc_width + o] = v;
+    }
+}
+
+static __global__ void hc_mix_gates(const float* normalized, const float* gate, float* mix, bool head) {
+    const int r = blockIdx.y, o = blockIdx.x * blockDim.x + threadIdx.x;
+    const float* x = normalized + size_t(r) * hc_width + o;
+    const float* g = gate + size_t(r) * hc_width + o;
+    float sum = 0.f;
+    for (int s = 0; s < streams; ++s) {
+        const float part = __fmul_rn(x[s * width], cpu_sigmoid(g[s * width]));
+        sum = head && s == 0 ? part : __fadd_rn(sum, part);
+    }
+    mix[size_t(r) * width + o] = __fmul_rn(sum, 0.25f);
+}
+
+template <bool Tiny>
 static __global__ void ab_cpu_order(const float* weight, const float* x, float* output, int cols) {
     const int o = (blockIdx.x * blockDim.x + threadIdx.x) / 32, r = blockIdx.y;
     if (o >= cols) return;

@@ -67,11 +67,21 @@ void q35_hc_read_cpu_order(float* residual, const float* branch, const float* pr
     const dim3 grid_down((count + 7) / 8, rows), grid_up(q35::width / 8, rows);
     if (tiny) {
         q35::hc_down_cpu_order<true><<<grid_down, 256, 0, s>>>(down.bf16, scratch, lo, inject, count);
-        check_launch("35b: CPU-order HC down");
-        q35::hc_up_cpu_order<true><<<grid_up, 256, 0, s>>>(up.bf16, scratch, lo, mixed, !inject);
     } else {
         q35::hc_down_cpu_order<false><<<grid_down, 256, 0, s>>>(down.bf16, scratch, lo, inject, count);
-        check_launch("35b: CPU-order HC down");
+    }
+    check_launch("35b: CPU-order HC down");
+    if (env_flag("FNX_Q35_PARALLEL_HC")) {
+        auto* gates = lo + size_t(rows) * q35::hc_rank;
+        if (tiny)
+            q35::hc_up_gates<true><<<dim3(q35::hc_width / 32, (rows + 3) / 4), 256, 0, s>>>(up.bf16, lo, gates, rows);
+        else
+            q35::hc_up_gates<false><<<dim3(q35::hc_width / 8, rows), 256, 0, s>>>(up.bf16, lo, gates, rows);
+        check_launch("35b: parallel CPU-order HC up");
+        q35::hc_mix_gates<<<dim3(q35::width / 256, rows), 256, 0, s>>>(scratch, gates, mixed, !inject);
+    } else if (tiny) {
+        q35::hc_up_cpu_order<true><<<grid_up, 256, 0, s>>>(up.bf16, scratch, lo, mixed, !inject);
+    } else {
         q35::hc_up_cpu_order<false><<<grid_up, 256, 0, s>>>(up.bf16, scratch, lo, mixed, !inject);
     }
     check_launch("35b: CPU-order HC up");

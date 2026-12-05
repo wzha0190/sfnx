@@ -1239,7 +1239,10 @@ __global__ void k_q35_hc_bf16_up(const uint16_t* w, const float* x, const float*
     if (!(threadIdx.x % 32)) mixed[(size_t) row * N + o] = m / HC;
 }
 
-size_t q35_hc_bf16_floats(int rows) { return (size_t) rows * (D + LR); }
+size_t q35_hc_bf16_floats(int rows) {
+    const int gates = env_flag("FNX_Q35_PARALLEL_HC") ? D : 0;
+    return size_t(rows) * (D + LR + gates);
+}
 
 void q35_hc_bf16(float* residual, const float* branch, const float* prev_inj, const float* norm,
                  const Q8S& down, const Q8S& up, float* inject, float* mixed, float* scratch,
