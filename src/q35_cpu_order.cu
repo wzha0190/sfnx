@@ -268,7 +268,11 @@ void q35_attention_cpu_order(const LayerW& l, float* index, float* qg, const flo
     check_launch("35b: CPU-order QSA scores");
     const auto err = cudaMemsetAsync(mask, 0, size_t(rows) * ctx, s);
     if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
-    q35::qsa_pages_mask<<<rows, 256, 0, s>>>(scores, ctl, logical_rows, row_offset, stride, ctx, mask);
+    if (ctx <= 8192)
+        q35::qsa_pages_mask<true><<<rows, 256, size_t(stride) * sizeof(float), s>>>(
+            scores, ctl, logical_rows, row_offset, stride, ctx, mask);
+    else
+        q35::qsa_pages_mask<false><<<rows, 256, 0, s>>>(scores, ctl, logical_rows, row_offset, stride, ctx, mask);
     check_launch("35b: CPU-order QSA mask");
     auto* keys = reinterpret_cast<__half*>(kc);
     auto* values = reinterpret_cast<__half*>(vc);

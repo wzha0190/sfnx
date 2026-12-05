@@ -84,6 +84,7 @@ static __global__ void qsa_pages_scores(const float* projected, const __half* po
     if (lane == 0) scores[size_t(r) * score_stride + p] = score;
 }
 
+template <bool CacheScores>
 static __global__ void qsa_pages_mask(const float* scores, const int* ctl, int logical_rows,
                                       int row_offset, int score_stride, int mask_stride, uint8_t* mask) {
     constexpr int top = idx_top / idx_pool;
@@ -94,16 +95,21 @@ static __global__ void qsa_pages_mask(const float* scores, const int* ctl, int l
         for (int i = threadIdx.x; i <= pos; i += blockDim.x) row_mask[i] = 1;
         return;
     }
-    if (threadIdx.x == 0) {
-        const int end = logical_rows == 1 ? pos + 1 : *ctl + logical_rows - row_offset;
-        const int padded = (end / idx_pool + 64) / 64 * 64;
-        int heap[top];
-        qsa_top_pools(scores + size_t(row) * score_stride, padded, heap, top);
-        for (int j = 0; j < top; ++j)
-            for (int i = 0; i < idx_pool; ++i)
-                row_mask[heap[j] * idx_pool + i] = 1;
-        for (int i = count * idx_pool; i <= pos; ++i) row_mask[i] = 1;
+    const int end = logical_rows == 1 ? pos + 1 : *ctl + logical_rows - row_offset;
+    const int padded = (end / idx_pool + 64) / 64 * 64;
+    const float* row_scores = scores + size_t(row) * score_stride;
+    __shared__ int heap[top];
+    if constexpr (CacheScores) {
+        extern __shared__ float local_scores[];
+        for (int j = threadIdx.x; j < padded; j += blockDim.x) local_scores[j] = row_scores[j];
+        __syncthreads();
+        row_scores = local_scores;
     }
+    if (threadIdx.x == 0) qsa_top_pools(row_scores, padded, heap, top);
+    __syncthreads();
+    for (int j = threadIdx.x; j < top; j += blockDim.x)
+        for (int i = 0; i < idx_pool; ++i) row_mask[heap[j] * idx_pool + i] = 1;
+    for (int i = count * idx_pool + threadIdx.x; i <= pos; i += blockDim.x) row_mask[i] = 1;
 }
 
 static __global__ void attn_append_cpu_order(float* qg, const float* key, const float* value,
