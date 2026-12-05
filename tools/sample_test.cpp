@@ -52,6 +52,7 @@ int main(int argc, char** argv) {
     fnx::Session sess(e, 4, FNX_35B ? 0 : 7, eos);
 #if FNX_35B
     if (prompt.empty()) { std::fprintf(stderr, "sample_test: empty prompt\n"); return 2; }
+    if (fnx::env_flag("FNX_Q35_PROMPT_PLAN")) e.plan_prompt_arithmetic(prompt);
     fnx::GenStats init_stats;
     sess.read(prompt, init_stats);
     const auto base = e.save_state(true);

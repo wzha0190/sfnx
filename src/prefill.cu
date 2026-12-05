@@ -343,6 +343,7 @@ struct Engine::Pf {
     void* q35_rec_q8k = nullptr;
     float* q35_attn_scores = nullptr;
     uint8_t* q35_attn_mask = nullptr;
+    float* q35_attn_tiles = nullptr;
 #endif
     uint16_t* h16;                    // the experts' swiglu rows as f16, for the tensor-core down product
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
@@ -819,6 +820,8 @@ void Engine::prefill_alloc() {
         if (b.q35_angles) {
             p->q35_attn_scores = palloc<float>(size_t(pf_c_) * q35_score_stride(max_ctx_));
             p->q35_attn_mask = palloc<uint8_t>(size_t(pf_c_) * max_ctx_);
+            if (env_flag("FNX_Q35_PARALLEL_KV") && max_ctx_ <= 8192)
+                p->q35_attn_tiles = palloc<float>(q35_attention_tile_floats(pf_c_, w.nq, max_ctx_));
         }
 #endif
         p->jobs_gu = palloc<BigJob>(pf_jobs_);
@@ -1018,10 +1021,10 @@ void Engine::prefill_draft(int C, int set) {
 
 #if FNX_35B
 void Engine::plan_prompt_arithmetic(const std::vector<int>& tokens) {
-    if (!cb_[0]->q35_prompt_counts || pf_c_ != q35_prompt_width || mtp_ ||
+    if (!cb_[0]->q35_prompt_counts || pf_c_ != q35_prompt_width ||
         pos_ != 0 || !pending_.empty() || !rows_pending_.lanes.empty() ||
         tokens.empty() || tokens.size() > size_t(max_ctx_))
-        throw std::runtime_error("35b: prompt planning needs an empty lane, 512-row batches and MTP off");
+        throw std::runtime_error("35b: prompt planning needs an empty lane and 512-row batches");
     const auto images = lanes_[(size_t) cur_].images;
     if (images.empty() && q35_text_plan_ready_ && tokens == q35_prompt_ids_) {
         q35_prompt_lane_ = cur_;
@@ -1035,15 +1038,19 @@ void Engine::plan_prompt_arithmetic(const std::vector<int>& tokens) {
     q35_prompt_ids_ = tokens;
     q35_prompt_end_ = int(tokens.size());
     q35_planning_ = true;
+    const Mtp* draft = mtp_;
+    mtp_ = nullptr;   // only the trunk's expert counts survive this pass
     try {
         prefill(tokens);
         reset();
         set_images(images);
     } catch (...) {
+        mtp_ = draft;
         q35_planning_ = false;
         q35_prompt_end_ = 0;
         throw;
     }
+    mtp_ = draft;
     q35_planning_ = false;
     q35_prompt_end_ = int(tokens.size());
     q35_text_plan_ready_ = images.empty();
@@ -1412,7 +1419,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         q35_attention_cpu_order(L, p.yidx, p.qg, p.k, p.v, b.qsa_ring[l], b.qsa_pooled[l],
                                                 b.kc[l], b.vc[l], b.pg, p.ctl, eps, rope_of(b.mrope), b.q35_angles,
                                                 w.q0, w.nq, C, logical_rows, row_offset, max_ctx_,
-                                                p.q35_attn_scores, p.q35_attn_mask, nullptr, p.att, s);
+                                                p.q35_attn_scores, p.q35_attn_mask, nullptr, p.q35_attn_tiles, p.att, s);
                         for (int g = 0; g < ng; ++g) {
                             const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
                             q35_mixer_collect(rows, logical_rows, row_offset + r0, b, w, L, p.att + size_t(r0) * w.nq * HD,

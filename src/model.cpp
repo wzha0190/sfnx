@@ -1219,8 +1219,6 @@ void throw_card_errors(const std::vector<std::string>& errs) {
 
 #if FNX_35B
 Mtp::Mtp(const Model& m, const std::string& file, const std::string& vocab_file) : g(file) {
-    if (&q35_trunk_split() != &q35::balanced)
-        throw std::runtime_error("35b: the complete recurrent K-block diagnostic is MTP-off only");
     if (!vocab_file.empty()) throw std::runtime_error("35b: native MTP uses the full vocabulary; no --draft-vocab");
     q35::check_q4(g, q35::Model::mtp);
     for (const char* key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.padding_token_id"})
@@ -1244,7 +1242,7 @@ Mtp::Mtp(const Model& m, const std::string& file, const std::string& vocab_file)
                 Up up{sink, nullptr, &mc.allocs};
                 const std::string b = "blk." + std::to_string(NL) + ".";
                 const auto t = [&](const std::string& name) -> const Tensor& { return g.t(b + name); };
-                const auto plan = q35::card_plan(q35::balanced, c);
+                const auto plan = q35::card_plan(q35_trunk_split(), c);
                 LayerW& l = mc.L;
                 for (int h = 0; h < 2; ++h) {
                     const std::string hc = h == 0 ? "hc_attn_" : "hc_ffn_";
