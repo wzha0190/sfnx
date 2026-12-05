@@ -75,7 +75,7 @@ Q35_MATH_HD inline float expf(float x) {
 }
 
 Q35_MATH_HD inline float log1pf(float x) {
-    constexpr float ln2_hi = 6.9313812256e-01f, ln2_lo = 9.0580006145e-06f, two25 = 3.355443200e+07f;
+    constexpr float ln2_hi = 6.9313812256e-01f, ln2_lo = 9.0580006145e-06f;
     constexpr float Lp1 = 6.6666668653e-01f, Lp2 = 4.0000000596e-01f, Lp3 = 2.8571429849e-01f,
                     Lp4 = 2.2222198546e-01f, Lp5 = 1.8183572590e-01f, Lp6 = 1.5313838422e-01f,
                     Lp7 = 1.4798198640e-01f;
