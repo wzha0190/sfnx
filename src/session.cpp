@@ -151,6 +151,9 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
 bool Session::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
 
 void Session::read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
+#if FNX_35B
+    prompt_head_ready_ = false;
+#endif
     if (prompt.empty()) throw std::runtime_error("session: an empty prompt");
     e_.use_lane(lane_);
     if ((int) prompt.size() + 1 > e_.max_ctx()) throw Refused("session: the prompt does not fit the context");
@@ -224,6 +227,24 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     st.prompt_tokens = n;
     st.reused = (int) at;
 #if FNX_35B
+    if (env_flag("FNX_Q35_PROMPT_HEAD") && at == 0 && !caching && !speculate && hints.images.empty()) {
+        e_.on_prefill_chunk = [&](int done) {
+            if (progress) progress(done, n);
+        };
+        try {
+            e_.prefill_last_logits(prompt);
+        } catch (...) {
+            e_.on_prefill_chunk = nullptr;
+            throw;
+        }
+        e_.on_prefill_chunk = nullptr;
+        live_.len = prompt.size();
+        prompt_ = prompt;
+        prompt_head_ready_ = true;
+        st.prompt_ms = ms_since(t0);
+        std::fprintf(stderr, "35b: read %d prompt tokens and their terminal logits in %.1f ms\n", n, st.prompt_ms);
+        return;
+    }
     if (env_flag("FNX_Q35_PROMPT_PLAN")) {
         // Lookahead does not commit any reusable prompt cells. It still
         // yields at prefill boundaries so cancellation and other lanes run.
@@ -304,6 +325,17 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     prompt_ = prompt;
     st.prompt_ms = ms_since(t0);
 }
+
+#if FNX_35B
+std::optional<int> Session::take_prompt_head(const Sampling& s, std::mt19937_64& rng) {
+    if (!prompt_head_ready_) return std::nullopt;
+    prompt_head_ready_ = false;
+    Engine::Penalties pen;
+    if (penalizes(s)) pen.rows.push_back(penalty_row(prompt_, s));
+    const auto top = e_.top_tokens(1, pen);
+    return s.temperature > 0.f ? sample_token(top.front(), s, rng) : top.front().front().second;
+}
+#endif
 
 void Session::checkpoint(Conv& c) {
     c.ckpts.push_back(e_.save_state(false));
@@ -478,12 +510,21 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         rows.insert(rows.end(), drafts.begin(), drafts.end());
         const int p = e_.pos();
         const auto tv = std::chrono::steady_clock::now();
-        std::vector<int> o = e_.verify(rows);
-        st.verify_ms += ms_since(tv);
-        st.verify_gpu_ms += e_.last_gpu_ms;
-        st.launch_ms += e_.last_launch_ms;
+        std::optional<int> prefilled;
+#if FNX_35B
+        prefilled = take_prompt_head(s, rng);
+#endif
+        std::vector<int> o;
+        if (prefilled) {
+            o.push_back(*prefilled);
+        } else {
+            o = e_.verify(rows);
+            st.verify_ms += ms_since(tv);
+            st.verify_gpu_ms += e_.last_gpu_ms;
+            st.launch_ms += e_.last_launch_ms;
+        }
         int n = 1;
-        if (!sample) {
+        if (!sample || prefilled) {
             while (n < (int) rows.size() && rows[n] == o[n - 1]) ++n;
         } else {
             // speculative sampling: draft rows[j + 1], drawn from q_j (a fixed draft: q_j is all on it), stands with
@@ -548,9 +589,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 done = true;
             }
         }
-        const auto tc = std::chrono::steady_clock::now();
-        e_.commit(used);
-        st.commit_ms += ms_since(tc);
+        if (!prefilled) {
+            const auto tc = std::chrono::steady_clock::now();
+            e_.commit(used);
+            st.commit_ms += ms_since(tc);
+        }
         ++st.rounds;
         st.drafts_offered += (long) drafts.size();
         st.drafts_accepted += used - 1;
@@ -608,6 +651,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
     }
     prompt_.clear();
+#if FNX_35B
+    prompt_head_ready_ = false;
+#endif
     timing_ = nullptr;
     st.decode_ms = ms_since(t0);
     return fin;

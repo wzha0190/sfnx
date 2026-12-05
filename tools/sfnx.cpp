@@ -919,15 +919,21 @@ struct Server {
         }
         // the first token: the prompt's last through a window of this lane alone
         const auto t1 = std::chrono::steady_clock::now();
-        const std::vector<int> o = e.step({sl.lane}, {r.ids.back()});
         sl.s = r.s;
         sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
         sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
-        int tok = o[0];
-        if (r.s.temperature > 0.f) {
-            fnx::Engine::Penalties pen;
-            if (fnx::penalizes(r.s)) pen.rows.push_back(fnx::penalty_row(sl.recent, r.s));
-            tok = fnx::sample_token(e.top_tokens(1, pen)[0], r.s, sl.rng);
+        int tok;
+#if FNX_35B
+        if (const auto ready = s.take_prompt_head(r.s, sl.rng)) tok = *ready;
+        else
+#endif
+        {
+            tok = e.step({sl.lane}, {r.ids.back()})[0];
+            if (r.s.temperature > 0.f) {
+                fnx::Engine::Penalties pen;
+                if (fnx::penalizes(r.s)) pen.rows.push_back(fnx::penalty_row(sl.recent, r.s));
+                tok = fnx::sample_token(e.top_tokens(1, pen)[0], r.s, sl.rng);
+            }
         }
         say("T " + std::to_string(tok));
         st.generated = 1;

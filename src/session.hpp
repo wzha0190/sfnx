@@ -115,6 +115,9 @@ public:
     std::shared_ptr<Engine::SeqState> unload();
     void reload(const Engine::SeqState& s);
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
+#if FNX_35B
+    std::optional<int> take_prompt_head(const Sampling& s, std::mt19937_64& rng);
+#endif
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked
     // between windows. The engine keeps every emitted token but the last
     Finish generate(int max_new, const Sampling& s, const std::function<void(int)>& emit, const std::atomic<bool>* stop,
@@ -135,6 +138,9 @@ private:
     void park_live_();
     void checkpoint(Conv& c);
     std::vector<int> prompt_;   // the prompt being answered (its last token not yet in the engine)
+#if FNX_35B
+    bool prompt_head_ready_ = false;
+#endif
     GenStats* timing_ = nullptr;   // generate()'s stats while it runs
     bool is_eos(int t) const;
     std::vector<int> lookup(const std::vector<int>& ctx, int d1) const;

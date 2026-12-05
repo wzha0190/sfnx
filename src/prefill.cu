@@ -1236,7 +1236,8 @@ void Engine::prefill_impl(const std::vector<int>& tokens, int after, bool last_l
         for (const PfChunk& c : ch) end += c.tokens.size();
         span = std::min(per, 2 * span);
         std::vector<PfChunk> next = chunks_of(end, (int) ((k + 1) & 1), span);
-        prefill_pass(ch, staging, last_logits && next.empty(), [&] { embed(end, next); });
+        const bool terminal = last_logits && next.empty();
+        prefill_pass(ch, staging, terminal, [&] { embed(end, next); });
         size_t completed = i;
         for (const PfChunk& c : ch) {
             completed += c.tokens.size();
@@ -1246,7 +1247,9 @@ void Engine::prefill_impl(const std::vector<int>& tokens, int after, bool last_l
                 continue;
             }
 #endif
-            if (on_prefill_chunk) on_prefill_chunk((int) completed);
+            // A callback can decode another lane and overwrite the head.
+            // After the terminal pass the caller consumes it immediately.
+            if (!terminal && on_prefill_chunk) on_prefill_chunk((int) completed);
         }
         i = end;
         ch = std::move(next);

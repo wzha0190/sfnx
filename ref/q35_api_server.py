@@ -53,6 +53,9 @@ def main():
                        args=["--native", str(a.model), "--max-context", "4096",
                              "--spec", "0", "--lookup", "0", "--conversation-cache-mib", "1024" if vision else "0"],
                        model_name=ALIAS, parallel=3 if vision else 2, api_monitor=False, repeat_stop_tokens=0)
+        engine_log = a.evidence / f"{a.backend}.engine.log"
+        engine_log.touch(exist_ok=False)
+        options["log"] = str(engine_log)
         if vision:
             options["args"].append("--vision")
             options["vision"] = dict(exe="bin/sfnx-vision", mmproj=str(a.projector), model=str(a.model), threads=8)
