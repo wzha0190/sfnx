@@ -133,11 +133,103 @@ struct PagedCpuKV {
     __device__ const __half* value_at(int row) const { return value + kvp_row(pg, row); }
 };
 
+static __global__ void attn_pages_parts(const float* qg, const __half* key, const __half* value,
+                                        KvPages pg, const int* ctl, int first_head, int heads,
+                                        const uint8_t* mask, int mask_stride, float* parts) {
+    const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x, segment = blockIdx.z;
+    const int pos = *ctl + r, padded = (pos + 256) / 256 * 256;
+    const bool split = padded >= 512;
+    if (!split && segment != 0) return;
+    const int chunk = split ? padded / cpu_attention_chunks : padded;
+    const int begin = segment * chunk, end = min(begin + chunk, pos + 1);
+    const int kvh = (first_head + h) / (attn_heads / attn_kv_heads);
+    const size_t head = size_t(r) * heads + h;
+    const PagedCpuKV kv{key + kvh * attn_dim, value + kvh * attn_dim, pg};
+    constexpr int tile = attn_dim / 32;
+    __shared__ float scores[tile], previous[tile], weight[tile];
+    const uint8_t* visible = mask + size_t(r) * mask_stride;
+    const float* q = qg + head * 2 * attn_dim;
+    const int warp = d / 32, lane = d % 32;
+    float sum = 0.f, peak = -INFINITY, part = 0.f;
+    for (int t = begin; t < end; t += tile) {
+        // Eight independent dot products; only the softmax scan depends on
+        // the preceding cell. No change to the floating-point order.
+        const int j = t + warp;
+        if (j < end && visible[j]) {
+            const float dot = cpu_attention_dot(q, kv.key_at(j), lane);
+            if (lane == 0) scores[warp] = __fadd_rn(__fmul_rn(dot, 1.f / 16.f), 0.f);
+        }
+        __syncthreads();
+        if (d == 0) {
+            for (int i = 0; i < tile && t + i < end; ++i) {
+                if (!visible[t + i]) continue;
+                const float score = scores[i];
+                float ms = 1.f, vs = 1.f;
+                if (score > peak) {
+                    ms = cpu_attention_exp(__fsub_rn(peak, score));
+                    peak = score;
+                } else {
+                    vs = cpu_attention_exp(__fsub_rn(score, peak));
+                }
+                sum = __fmaf_rn(sum, ms, vs);
+                previous[i] = ms;
+                weight[i] = vs;
+            }
+        }
+        __syncthreads();
+        for (int i = 0; i < tile && t + i < end; ++i) {
+            if (visible[t + i]) part = __fmaf_rn(__half2float(kv.value_at(t + i)[d]), weight[i], __fmul_rn(part, previous[i]));
+        }
+        __syncthreads();
+    }
+    float* dest = parts + (head * cpu_attention_chunks + segment) * (attn_dim + 2);
+    dest[d] = part;
+    if (d == 0) {
+        dest[attn_dim] = sum;
+        dest[attn_dim + 1] = peak;
+    }
+}
+
+static __global__ void attn_pages_merge(const float* qg, const int* ctl, const float* parts, int heads, float* out) {
+    const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    const bool split = *ctl + r >= 256;
+    const size_t head = size_t(r) * heads + h;
+    const float* partials = parts + head * cpu_attention_chunks * (attn_dim + 2);
+    float value = partials[d], norm = partials[attn_dim];
+    if (split) {
+        __shared__ float old_scale[cpu_attention_chunks], new_scale[cpu_attention_chunks], sum;
+        if (d == 0) {
+            float peak = -INFINITY;
+            sum = 0.f;
+            for (int j = 0; j < cpu_attention_chunks; ++j) {
+                const float* p = partials + j * (attn_dim + 2);
+                const float s = p[attn_dim], m = p[attn_dim + 1];
+                if (s == 0.f) continue;
+                const float next = fmaxf(peak, m);
+                old_scale[j] = cpu_attention_exp(__fsub_rn(peak, next));
+                new_scale[j] = cpu_attention_exp(__fsub_rn(m, next));
+                sum = __fmaf_rn(sum, old_scale[j], __fmul_rn(s, new_scale[j]));
+                peak = next;
+            }
+        }
+        __syncthreads();
+        value = 0.f;
+        for (int j = 0; j < cpu_attention_chunks; ++j) {
+            const float* p = partials + j * (attn_dim + 2);
+            if (p[attn_dim] != 0.f) value = __fmaf_rn(value, old_scale[j], __fmul_rn(p[d], new_scale[j]));
+        }
+        norm = sum;
+    }
+    const float inv = norm == 0.f ? 0.f : __fdiv_rn(1.f, norm);
+    const float gate = cpu_sigmoid(qg[head * 2 * attn_dim + attn_dim + d]);
+    out[head * attn_dim + d] = __fmul_rn(__fmul_rn(value, inv), gate);
+}
+
 static __global__ void attn_pages_cpu_order(const float* qg, const __half* key, const __half* value,
                                             KvPages pg, const int* ctl, int first_head, int heads,
                                             int rows, int logical_rows, const uint8_t* mask, int mask_stride,
                                             float* output) {
-    constexpr int threads = 8, scale_divisor = 16;
+    constexpr int scale_divisor = 16;
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x, start = *ctl;
     const int kvh = (first_head + h) / (attn_heads / attn_kv_heads);
     const int total = start + (logical_rows > 1 ? rows : r + 1);
@@ -145,7 +237,7 @@ static __global__ void attn_pages_cpu_order(const float* qg, const __half* key, 
     const size_t qi = (size_t(r) * heads + h) * attn_dim;
     const float* q = qg + qi * 2;
     const PagedCpuKV kv{key + kvh * attn_dim, value + kvh * attn_dim, pg};
-    output[qi + d] = cpu_attention(q, q + attn_dim, kv, logical_rows, start + r, total, padded, threads,
+    output[qi + d] = cpu_attention(q, q + attn_dim, kv, logical_rows, start + r, total, padded, cpu_attention_chunks,
                                     1.f / scale_divisor, mask + size_t(r) * mask_stride);
 }
 

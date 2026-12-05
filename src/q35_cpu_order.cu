@@ -242,7 +242,7 @@ void q35_attention_cpu_order(const LayerW& l, float* index, float* qg, const flo
                              uint16_t* ring, uint16_t* pooled, uint16_t* kc, uint16_t* vc, const KvPages& pg,
                              const int* ctl, float eps, Rope rope, const float* angles, int first_head, int heads,
                              int rows, int logical_rows, int row_offset, int ctx, float* scores,
-                             uint8_t* mask, float* out, void* stream) {
+                             uint8_t* mask, float* parts, float* out, void* stream) {
     if (pg.q8 || pg.rows != KVP_POS || rope.scaled || !angles || rows < 1 || rows > 512 ||
         logical_rows < 1 || row_offset < 0 || (logical_rows > 1 && rows + row_offset > logical_rows) || first_head < 0 ||
         heads < 1 || first_head + heads > NQH)
@@ -265,6 +265,14 @@ void q35_attention_cpu_order(const LayerW& l, float* index, float* qg, const flo
     q35::attn_append_cpu_order<<<dim3(rows, heads + NKVH), HD, 0, s>>>(
         qg, k, v, l.q_norm, l.k_norm, eps, angles, rope, ctl, keys, values, pg, heads);
     check_launch("35b: CPU-order attention append");
+    if (parts && logical_rows == 1) {
+        q35::attn_pages_parts<<<dim3(rows, heads, q35::cpu_attention_chunks), HD, 0, s>>>(
+            qg, keys, values, pg, ctl, first_head, heads, mask, ctx, parts);
+        check_launch("35b: CPU-order parallel KV chunks");
+        q35::attn_pages_merge<<<dim3(rows, heads), HD, 0, s>>>(qg, ctl, parts, heads, out);
+        check_launch("35b: CPU-order KV merge");
+        return;
+    }
     q35::attn_pages_cpu_order<<<dim3(rows, heads), HD, 0, s>>>(qg, keys, values, pg, ctl, first_head, heads,
                                                             rows, logical_rows, mask, ctx, out);
     check_launch("35b: CPU-order attention");

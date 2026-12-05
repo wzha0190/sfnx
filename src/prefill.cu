@@ -1412,7 +1412,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         q35_attention_cpu_order(L, p.yidx, p.qg, p.k, p.v, b.qsa_ring[l], b.qsa_pooled[l],
                                                 b.kc[l], b.vc[l], b.pg, p.ctl, eps, rope_of(b.mrope), b.q35_angles,
                                                 w.q0, w.nq, C, logical_rows, row_offset, max_ctx_,
-                                                p.q35_attn_scores, p.q35_attn_mask, p.att, s);
+                                                p.q35_attn_scores, p.q35_attn_mask, nullptr, p.att, s);
                         for (int g = 0; g < ng; ++g) {
                             const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
                             q35_mixer_collect(rows, logical_rows, row_offset + r0, b, w, L, p.att + size_t(r0) * w.nq * HD,

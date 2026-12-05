@@ -79,6 +79,39 @@ __device__ inline float cpu_attention_vec_exp(float x) {
 }
 
 template <typename Reader>
+__device__ float cpu_attention_online_chunk(const float* q, const Reader& kv, int first, int end, float scale,
+                                            const uint8_t* visible, float& S, float& M, float& ms, float& vs) {
+    const int d = threadIdx.x;
+    if (d == 0) {
+        S = 0.f;
+        M = -INFINITY;
+    }
+    __syncthreads();
+    float part = 0.f;
+    for (int j = first; j < end; ++j) {
+        if (visible && !visible[j]) continue;
+        if (d < 32) {
+            const float dot = cpu_attention_dot(q, kv.key_at(j), d);
+            if (d == 0) {
+                const float score = __fadd_rn(__fmul_rn(dot, scale), 0.f);
+                ms = vs = 1.f;
+                if (score > M) {
+                    ms = cpu_attention_exp(__fsub_rn(M, score));
+                    M = score;
+                } else {
+                    vs = cpu_attention_exp(__fsub_rn(score, M));
+                }
+                S = __fmaf_rn(S, ms, vs);
+            }
+        }
+        __syncthreads();
+        part = __fmaf_rn(__half2float(kv.value_at(j)[d]), vs, __fmul_rn(part, ms));
+        __syncthreads();
+    }
+    return part;
+}
+
+template <typename Reader>
 __device__ float cpu_attention(const float* q, const float* gate, const Reader& kv, int logical_rows,
                                int last, int kv_rows, int padded, int threads, float scale,
                                const uint8_t* visible) {
@@ -140,32 +173,7 @@ __device__ float cpu_attention(const float* q, const float* gate, const Reader& 
         const int chunk = split ? (padded + threads - 1) / threads : padded;
         float total_s = 0.f, total_m = -INFINITY;
         for (int c = 0; c <= last; c += chunk) {
-            if (d == 0) {
-                S = 0.f;
-                M = -INFINITY;
-            }
-            __syncthreads();
-            float part = 0.f;
-            for (int j = c; j < c + chunk && j <= last; ++j) {
-                if (visible && !visible[j]) continue;
-                if (d < 32) {
-                    const float dot = cpu_attention_dot(q, kv.key_at(j), d);
-                    if (d == 0) {
-                        const float score = __fadd_rn(__fmul_rn(dot, scale), 0.f);
-                        ms = vs = 1.f;
-                        if (score > M) {
-                            ms = cpu_attention_exp(__fsub_rn(M, score));
-                            M = score;
-                        } else {
-                            vs = cpu_attention_exp(__fsub_rn(score, M));
-                        }
-                        S = __fmaf_rn(S, ms, vs);
-                    }
-                }
-                __syncthreads();
-                part = __fmaf_rn(__half2float(kv.value_at(j)[d]), vs, __fmul_rn(part, ms));
-                __syncthreads();
-            }
+            const float part = cpu_attention_online_chunk(q, kv, c, min(c + chunk, last + 1), scale, visible, S, M, ms, vs);
             if (split) {
                 if (d == 0 && S != 0.f) {
                     const float next = fmaxf(total_m, M);

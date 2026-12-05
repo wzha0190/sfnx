@@ -233,7 +233,7 @@ void q35_attention_cpu_order(const LayerW&, float* index, float* qg, const float
                              uint16_t* ring, uint16_t* pooled, uint16_t* kc, uint16_t* vc, const KvPages& pg,
                              const int* ctl, float eps, Rope rope, const float* angles, int first_head, int heads,
                              int rows, int logical_rows, int row_offset, int ctx, float* scores,
-                             uint8_t* mask, float* out, void* st);
+                             uint8_t* mask, float* parts, float* out, void* st);
 #endif
 #ifdef __CUDACC__
 __device__ __forceinline__ size_t kvp_row(const KvPages& g, int r) {

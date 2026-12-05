@@ -7,6 +7,7 @@ inline constexpr int cards = 3, layers = 40, width = 2048, context = 1048576, vo
 inline constexpr int streams = 4, hc_width = streams * width, hc_rank = 256;
 inline constexpr int experts = 256, top_experts = 8, ff = 512, shared_ff = 512;
 inline constexpr int query_heads = 16, kv_heads = 2, att_dim = 256, rope_dim = 64;
+inline constexpr int cpu_attention_chunks = 8;
 inline constexpr int key_heads = 16, value_heads = 32, rec_dim = 128, conv_kernel = 4;
 inline constexpr int idx_heads = 4, idx_dim = 128, idx_top = 2048, idx_pool = 4;
 inline constexpr int ple_layer = 1, ple_orders = 3, ple_heads_per_order = 8;
