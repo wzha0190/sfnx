@@ -226,7 +226,9 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     live_.used = ++cache_->clock;
     st.prompt_tokens = n;
     st.reused = (int) at;
+    bool image_terminal = false;
 #if FNX_35B
+    image_terminal = !speculate && !hints.images.empty() && env_flag("FNX_Q35_IMAGE_BATCH_PLE");
     if (env_flag("FNX_Q35_PROMPT_HEAD") && at == 0 && !caching && !speculate && hints.images.empty()) {
         e_.on_prefill_chunk = [&](int done) {
             if (progress) progress(done, n);
@@ -245,7 +247,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         std::fprintf(stderr, "35b: read %d prompt tokens and their terminal logits in %.1f ms\n", n, st.prompt_ms);
         return;
     }
-    if (env_flag("FNX_Q35_PROMPT_PLAN")) {
+    if (!image_terminal && env_flag("FNX_Q35_PROMPT_PLAN")) {
         // Lookahead does not commit any reusable prompt cells. It still
         // yields at prefill boundaries so cancellation and other lanes run.
         e_.on_prefill_chunk = [&](int) {
@@ -282,9 +284,21 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                 }
                 break;
             }
+#if FNX_35B
+    if (image_terminal) {
+        // mtmd submits text and image embeddings as separate logical batches.
+        for (const auto& image : hints.images) {
+            const size_t begin = image.cell, end = begin + image.n;
+            if (end >= prompt.size()) throw Refused("35b: the image prompt must end with text");
+            if (begin > at) cps.push_back(begin);
+            if (end > at) cps.push_back(end);
+        }
+    }
+#endif
     std::sort(cps.begin(), cps.end());
     cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
-    cps.push_back(body);
+    const size_t read_end = image_terminal ? prompt.size() : body;
+    cps.push_back(read_end);
     size_t pos = at;
     for (size_t end : cps) {
         if (end > pos) {
@@ -293,6 +307,10 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                 if (progress) progress((int) pos + done, n);
             };
             try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
+#if FNX_35B
+                if (image_terminal && end == read_end) e_.prefill_last_logits(seg);
+                else
+#endif
                 e_.prefill(seg, prompt[end]);
             } catch (...) {
                 e_.on_prefill_chunk = nullptr;
@@ -301,7 +319,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             e_.on_prefill_chunk = nullptr;
             pos = end;
         }
-        if (end == body) break;
+        if (end == read_end) break;
         if (end == root) {
             bool have = false;
             for (const Conv& p : cache_->parked) have = have || (p.kv->tokens.size() == root && std::equal(p.kv->tokens.begin(), p.kv->tokens.end(), prompt.begin()));
@@ -318,11 +336,14 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                              root, cache_->parked.back().ckpts.size(), ms_since(t_root));
             }
         }
-        checkpoint(live_);
+        if (caching) checkpoint(live_);
     }
-    live_.len = body;
+    live_.len = read_end;
     evict(0);
     prompt_ = prompt;
+#if FNX_35B
+    prompt_head_ready_ = image_terminal;
+#endif
     st.prompt_ms = ms_since(t0);
 }
 

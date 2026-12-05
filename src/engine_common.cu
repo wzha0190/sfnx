@@ -191,6 +191,9 @@ void Engine::use_lane(int i) {
 
 void Engine::set_images(const std::vector<Image>& images) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("set_images: a window is not committed");
+#if FNX_35B
+    if (!images.empty() && cur_ == q35_prompt_lane_ && env_flag("FNX_Q35_IMAGE_BATCH_PLE")) q35_prompt_end_ = 0;
+#endif
     int end = 0;
     for (const Image& im : images) {
         if (im.nx < 1 || im.ny < 1 || im.n != im.nx * im.ny) throw std::runtime_error("set_images: an image's cells are not its grid");
