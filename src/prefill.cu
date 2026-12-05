@@ -1446,6 +1446,21 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, s);
 #if FNX_35B
                 if (dump && c == 0) trace("ffn_in", l, pos0[j], p.mixed, N);
+                if (b.q35_ffn_q8k) {
+                    if (staging) throw std::runtime_error("35b: CPU-order FFN requires directly resident experts");
+                    q35_route_cpu_order(L.router, p.mixed, p.logits, p.topi, p.topw, C, true, s);
+                    if (dump && c == 0) trace("router", l, pos0[j], p.logits, NEXP + 1);
+                    ckc(cudaMemsetAsync(p.cnt, 0, NEXP * sizeof(int), s), "expert counts");
+                    route_count(p.topi, P, p.cnt, s);
+                    if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
+                    for (int g = 0; g < ng; ++g) {
+                        const int r0 = g * MAXT, rows = std::min(MAXT, C - r0);
+                        q35_ffn_collect(rows, C, r0, b, w, L, p.mixed + size_t(r0) * N, p.topi + r0 * TOPK,
+                                        p.topw + r0 * TOPK, p.cnt, p.logits + r0 * (NEXP + 1), p.bo_f + size_t(r0) * N,
+                                        (const unsigned*) (p.ctl + 3 + 2 * g));
+                    }
+                    return;
+                }
 #endif
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
                 pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
@@ -1509,6 +1524,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 m.part = p.part;
                 m.topw = p.topw;
                 m.logits = p.logits;
+#if FNX_35B
+                if (b.q35_ffn_q8k) {
+                    if (p.overlap) ring_async(c, b, p, p.bo_f, nullptr, j, p.ev_rf[j], C);
+                    else pf_ring(p, c, p.bo_f, C, nullptr, b.ring.err, b.st);
+                    return;
+                }
+#endif
                 if (p.ring_sm) ring_sum(p.ring, p.bo_f, C, (const unsigned*) (p.ctl + 1), 2 * l + 1, b.st, m);
                 else if (p.overlap) ring_async(c, b, p, p.bo_f, &m, j, p.ev_rf[j], C);
                 else pf_ring(p, c, p.bo_f, C, &m, b.ring.err, b.st);

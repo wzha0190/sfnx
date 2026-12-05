@@ -903,12 +903,21 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
 #if FNX_35B
         const Tensor& dn = L(l, "ffn_down_exps.weight");
-        // q35_cols views all GGUF rows (expert-major) for one upload. Kernels address it by expert stride.
-        w.down_e = up.q35_cols(dn, q35_plan.expert_out);
-        w.down_e.n_out = N;
-        w.down_e_stride = (size_t) N * w.down_e.row_bytes;
-        w.sh_gu = up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1));
-        w.sh_down = up.q35_cols(L(l, "ffn_down_shexp.weight"), q35_plan.expert_out);
+        const Tensor& sh_dn = L(l, "ffn_down_shexp.weight");
+        if (env_flag("FNX_Q35_FFN_CPU_ORDER")) {
+            const auto ff_rows = range(0, q35::ff);
+            w.down_e = up.expert_rows(dn, c.q35_rec_row0, rec_row1, w.down_e_stride);
+            w.sh_down = up.rows(sh_dn, range(c.q35_rec_row0, rec_row1));
+            w.sh_gu = up.rows2(L(l, "ffn_gate_shexp.weight"), ff_rows, L(l, "ffn_up_shexp.weight"), ff_rows);
+        } else {
+            // q35_cols views GGUF rows in expert order. Kernels address it by expert stride.
+            w.down_e = up.q35_cols(dn, q35_plan.expert_out);
+            w.down_e.n_out = N;
+            w.down_e_stride = (size_t) N * w.down_e.row_bytes;
+            w.sh_gu = up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"),
+                               range(c.ff0, c.ff1));
+            w.sh_down = up.q35_cols(sh_dn, q35_plan.expert_out);
+        }
 #else
         w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd);
         w.sh_gu = up.dense(up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
@@ -1397,6 +1406,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (env_flag("FNX_Q35_REC_OUT_CPU_ORDER") &&
         (!env_flag("FNX_Q35_GDN_CPU_ORDER") || !env_flag("FNX_RING_F32")))
         throw std::runtime_error("35b: CPU-order recurrent output requires CPU-order GDN and an F32 ring");
+    if (env_flag("FNX_Q35_FFN_CPU_ORDER") && !env_flag("FNX_Q35_REC_OUT_CPU_ORDER"))
+        throw std::runtime_error("35b: CPU-order FFN requires CPU-order recurrent output");
     if (env_flag("FNX_Q35_REC_Q8K") &&
         (&q35_split != &q35::whole_k_blocks || env_flag("FNX_Q35_RECURRENT_MMQ") ||
          env_flag("FNX_Q35_TRUNK_MMQ") || env_flag("FNX_Q35_PREFILL_MMQ")))

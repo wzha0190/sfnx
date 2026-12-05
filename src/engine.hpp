@@ -347,6 +347,9 @@ private:
     void q35_head_project(int T, CardBuf& b, const CardW& w);
     void q35_gdn_collect(int rows, int logical_rows, int row_offset, CardBuf& b, const CardW& w, const LayerW& L,
                          const float* input, float* output, const unsigned* tag);
+    void q35_ffn_collect(int rows, int logical_rows, int row_offset, CardBuf& b, const CardW& w, const LayerW& L,
+                         const float* mixed, const int* ids, const float* weights, const int* counts,
+                         const float* logits, float* output, const unsigned* tag);
 #endif
     void attn_project(int T, CardBuf& b, const LayerW& L, bool fuse);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,

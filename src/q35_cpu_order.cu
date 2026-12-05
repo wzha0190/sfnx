@@ -1,12 +1,15 @@
 // Strict floating-point build for CPU-order Qwen4-35B projection diagnostics.
 #include "kernels.hpp"
+#include "q35_cpu_ffn.cuh"
 #include "q35_cpu_gdn.cuh"
 #include "q35_cpu_hc.cuh"
 #include "q35_cpu_order.cuh"
 #include "q35_cpu_ple.cuh"
+#include "q35_cpu_router.cuh"
 
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace fnx {
 
@@ -134,6 +137,80 @@ void q35_ple_post_cpu_order(float* residual, const float* key, const float* valu
     q35::ple_conv_cpu_order<MAXT><<<q35::hc_width / 256, 256, 0, s>>>(
         residual, scratch, norm, conv, history, snapshots, rows);
     check_launch("35b: CPU-order PLE convolution");
+}
+
+void q35_route_cpu_order(const float* w, const float* x, float* logits, int* ids, float* top_weights,
+                         int rows, bool prompt, void* stream) {
+    constexpr int warps = 8;
+    const dim3 grid((q35::experts + warps) / warps, rows);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (prompt && rows > 1) q35::router_logits_cpu_order<true><<<grid, warps * 32, 0, s>>>(w, x, logits);
+    else q35::router_logits_cpu_order<false><<<grid, warps * 32, 0, s>>>(w, x, logits);
+    check_launch("35b: CPU-order router logits");
+    q35::route_cpu_order<<<rows, q35::experts, 0, s>>>(logits, ids, top_weights);
+    check_launch("35b: CPU-order expert picks");
+}
+
+void q35_ffn_gate_cpu_order(const LayerW& l, const float* mixed, const int* ids, const int* counts,
+                            int rows, int logical_rows, int row_offset, int first, int last, void* packed,
+                            float* halves, float* shared, void* stream) {
+    const int channels = last - first;
+    if (channels <= 0 || l.gu_e.n_out != 2 * channels || l.gu_e.n_in != N || l.sh_gu.n_out != 2 * q35::ff ||
+        (l.gu_e.type != T_Q4_K && l.gu_e.type != T_Q6_K))
+        throw std::runtime_error("35b: CPU-order FFN requires complete gate/up dots");
+    const auto s = static_cast<cudaStream_t>(stream);
+    q35_pack_cpu_order(mixed, packed, N, rows, stream);
+    auto err = cudaMemsetAsync(halves, 0, size_t(rows) * 2 * N * sizeof(float), s);
+    if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+    const dim3 grid((channels + 15) / 16, rows * TOPK);
+    const auto* weight = static_cast<const uint8_t*>(l.gu_e.p);
+    const auto* activation = static_cast<const q35::Q8KBlock*>(packed);
+    if (l.gu_e.type == T_Q4_K)
+        q35::ffn_gate_cpu_order<true><<<grid, 128, 0, s>>>(weight, l.gu_e_stride, activation, ids, counts,
+                                                          halves, rows, first, channels);
+    else
+        q35::ffn_gate_cpu_order<false><<<grid, 128, 0, s>>>(weight, l.gu_e_stride, activation, ids, counts,
+                                                           halves, rows, first, channels);
+    check_launch("35b: CPU-order expert gate/up");
+    q35_project_cpu_order(l.sh_gu, packed, shared, rows, logical_rows, row_offset, stream);
+    q35::ffn_shared_act_cpu_order<<<(rows * q35::ff + 255) / 256, 256, 0, s>>>(
+        shared, shared + size_t(rows) * 2 * q35::ff, rows);
+    check_launch("35b: CPU-order shared activation");
+}
+
+void q35_ffn_down_cpu_order(const LayerW& l, const float* halves, const float* shared,
+                            const int* ids, const float* top_weights, const int* counts, const float* logits,
+                            int rows, int logical_rows, int row_offset, int first, void* packed,
+                            float* out, void* stream) {
+    const int columns = l.down_e.n_out;
+    if (first < 0 || columns <= 0 || first + columns > N || columns != l.sh_down.n_out ||
+        l.down_e.n_in != q35::ff || l.sh_down.n_in != q35::ff ||
+        (l.down_e.type != T_Q4_K && l.down_e.type != T_Q6_K) ||
+        (l.sh_down.type != T_Q4_K && l.sh_down.type != T_Q6_K))
+        throw std::runtime_error("35b: CPU-order FFN requires complete down dots");
+    auto* activation = static_cast<q35::Q8KBlock*>(packed);
+    q35_pack_recurrent_halves(halves, activation, rows, stream);
+    q35_pack_cpu_order(shared + size_t(rows) * 2 * q35::ff, activation + size_t(rows) * (2 * N / 256),
+                       q35::ff, rows, stream);
+    const auto s = static_cast<cudaStream_t>(stream);
+    auto err = cudaMemsetAsync(out, 0, size_t(rows) * N * sizeof(float), s);
+    if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+    const dim3 grid((columns + 15) / 16, rows);
+    const auto* weight = static_cast<const uint8_t*>(l.down_e.p);
+    const auto* sw = static_cast<const uint8_t*>(l.sh_down.p);
+    auto launch = [&](auto routed, auto shared_q4) {
+        q35::ffn_down_cpu_order<decltype(routed)::value, decltype(shared_q4)::value><<<grid, 128, 0, s>>>(
+            weight, l.down_e_stride, sw, activation, ids, top_weights, counts, logits, out,
+            rows, logical_rows, row_offset, first, columns);
+    };
+    if (l.down_e.type == T_Q4_K) {
+        if (l.sh_down.type == T_Q4_K) launch(std::true_type{}, std::true_type{});
+        else launch(std::true_type{}, std::false_type{});
+    } else {
+        if (l.sh_down.type == T_Q4_K) launch(std::false_type{}, std::true_type{});
+        else launch(std::false_type{}, std::false_type{});
+    }
+    check_launch("35b: CPU-order expert down and combine");
 }
 
 }  // namespace fnx

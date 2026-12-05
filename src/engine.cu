@@ -188,6 +188,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 b->q35_rec_stripe = dalloc<float>(size_t(MAXT) * (N / NCARD + 1));
             }
         }
+        if (env_flag("FNX_Q35_FFN_CPU_ORDER")) {
+            b->q35_ffn_q8k = dalloc<uint8_t>(size_t(MAXT) * (2 * N + q35::ff) / 256 * Q35_Q8K_BLOCK_BYTES);
+            b->q35_ffn_shared = dalloc<float>(size_t(MAXT) * 3 * q35::ff);
+        }
         b->q35_mmq_trunk = env_flag("FNX_Q35_TRUNK_MMQ");
         if (b->q35_mmq_trunk || env_flag("FNX_Q35_RECURRENT_MMQ")) {
             const int cols = std::max({N, w.ssm_pack_cols, b->q35_mmq_trunk ? TOPK * w.ff_pack_cols : 0});
@@ -979,14 +983,26 @@ void Engine::q35_gdn_collect(int rows, int logical_rows, int row_offset, CardBuf
                              const float* input, float* output, const unsigned* tag) {
     // The recurrent heads stay sharded. Gather activations before taking
     // complete GGUF dots so the floats are accumulated in original K-block order.
-    const int call = 128 + NL + 2 * int(&L - w.L.data());
-    static_assert(128 + 3 * NL <= RING_CALLS, "recurrent gathers need two tags per layer");
+    const int call = 2 * NL + 2 * int(&L - w.L.data());
     q35_recurrent_halves(input, b.q35_rec_halves, w.q35_rec_from, w.nv() * HS, rows, b.st);
     ring_sum(b.ring, b.q35_rec_halves, rows, tag, call, b.st);
     ring_sum(b.ring, b.q35_rec_halves + size_t(rows) * N, rows, tag, call + 1, b.st);
     q35_pack_recurrent_halves(b.q35_rec_halves, b.q35_rec_q8k, rows, b.st);
     q35_project_cpu_order(L.ssm_out, b.q35_rec_q8k, b.q35_rec_stripe, rows, logical_rows, row_offset, b.st);
     q35_expand_projection(b.q35_rec_stripe, output, w.q35_rec_row0, L.ssm_out.n_out, rows, b.st);
+}
+
+void Engine::q35_ffn_collect(int rows, int logical_rows, int row_offset, CardBuf& b, const CardW& w, const LayerW& L,
+                             const float* mixed, const int* ids, const float* weights, const int* counts,
+                             const float* logits, float* output, const unsigned* tag) {
+    const int call = 4 * NL + 2 * int(&L - w.L.data());
+    static_assert(6 * NL <= RING_CALLS, "CPU-order mixers and FFN need four extra ring calls per layer");
+    q35_ffn_gate_cpu_order(L, mixed, ids, counts, rows, logical_rows, row_offset, w.ff0, w.ff1, b.q35_rec_q8k,
+                           b.q35_rec_halves, b.q35_ffn_shared, b.st);
+    ring_sum(b.ring, b.q35_rec_halves, rows, tag, call, b.st);
+    ring_sum(b.ring, b.q35_rec_halves + size_t(rows) * N, rows, tag, call + 1, b.st);
+    q35_ffn_down_cpu_order(L, b.q35_rec_halves, b.q35_ffn_shared, ids, weights, counts, logits, rows,
+                           logical_rows, row_offset, w.q35_rec_row0, b.q35_ffn_q8k, output, b.st);
 }
 
 void Engine::q35_ple_project(int T, CardBuf& b, const CardW& w) {
@@ -1062,6 +1078,13 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
             T, b.st, b.xq, q4k_sums);
 #if FNX_35B
     if (L.down_e.ep) throw std::runtime_error("35b: expert decode needs direct VRAM residency");
+    if (b.q35_ffn_q8k && L.down_e.n_out < N) {
+        const auto* tag = (const unsigned*) (ctl + 1);
+        q35_route_cpu_order(L.router, b.mixed, b.logits, b.topi, b.topw, T, false, b.st);
+        q35_ffn_collect(T, 1, 0, b, w, L, b.mixed, b.topi, b.topw, nullptr, b.logits, b.bo_f, tag);
+        ring_sum(b.ring, b.bo_f, T, tag, call, b.st);
+        return;
+    }
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st);
     if (b.q35_mmq_trunk) {
         q35_mmq_ffn(L.gu_e, L.down_e, L.gu_e_stride, L.down_e_stride, b.topi, b.mixed,

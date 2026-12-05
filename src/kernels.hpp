@@ -46,6 +46,15 @@ void q35_pack_cpu_order(const float* input, void* packed, int cols, int rows, vo
 void q35_recurrent_halves(const float* input, float* halves, const int* from, int local, int rows, void* st);
 void q35_pack_recurrent_halves(const float* halves, void* packed, int rows, void* st);
 void q35_expand_projection(const float* partial, float* output, int col0, int cols, int rows, void* st);
+void q35_route_cpu_order(const float* w, const float* x, float* logits, int* ids, float* top_weights,
+                         int rows, bool prompt, void* st);
+void q35_ffn_gate_cpu_order(const LayerW&, const float* mixed, const int* ids, const int* counts,
+                            int rows, int logical_rows, int row_offset, int first, int last, void* packed,
+                            float* halves, float* shared, void* st);
+void q35_ffn_down_cpu_order(const LayerW&, const float* halves, const float* shared,
+                            const int* ids, const float* top_weights, const int* counts, const float* logits,
+                            int rows, int logical_rows, int row_offset, int first, void* packed,
+                            float* out, void* st);
 size_t q35_hc_bf16_floats(int rows);
 void q35_ab_bf16(const float* weights, const float* x, float* out, int output, int rows, void* st, bool tiny = false);
 void q35_ab_cpu_order(const float* weights, const float* x, float* out, int output, int rows, bool tiny, void* st);

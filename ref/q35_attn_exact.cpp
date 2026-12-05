@@ -286,7 +286,7 @@ extern "C" void q35_qsa_exact_select(int rows, int kv_rows, const float* query, 
             const float* key = keys + size_t(p) * IDX_WIDTH;
             for (int h = 0; h < IDX_HEADS; ++h) {
                 const float dot = q35_vec_dot_f32(IDX_WIDTH, q + h * IDX_WIDTH, key);
-                score = std::fma(std::fmax(dot, 0.0f), scale, score);
+                score += std::fmax(dot, 0.0f) * scale;
             }
             scores[p] = score;
         }

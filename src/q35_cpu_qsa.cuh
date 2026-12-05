@@ -23,7 +23,7 @@ __device__ inline float qsa_cpu_score(const float* q, const __half* k, int lane)
         value = __fadd_rn(value, __shfl_xor_sync(0xffffffff, value, 4));
         value = __fadd_rn(value, __shfl_xor_sync(0xffffffff, value, 1));
         value = __fadd_rn(value, __shfl_xor_sync(0xffffffff, value, 2));
-        total = __fmaf_rn(fmaxf(value, 0.f), scale, total);
+        total = __fadd_rn(total, __fmul_rn(fmaxf(value, 0.f), scale));
     }
     return total;
 }
