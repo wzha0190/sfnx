@@ -1023,6 +1023,14 @@ void Engine::plan_prompt_arithmetic(const std::vector<int>& tokens) {
         tokens.empty() || tokens.size() > size_t(max_ctx_))
         throw std::runtime_error("35b: prompt planning needs an empty lane, 512-row batches and MTP off");
     const auto images = lanes_[(size_t) cur_].images;
+    if (images.empty() && q35_text_plan_ready_ && tokens == q35_prompt_ids_) {
+        q35_prompt_lane_ = cur_;
+        q35_prompt_end_ = int(tokens.size());
+        std::fprintf(stderr, "35b: reused expert counts for %zu prompt tokens\n", tokens.size());
+        return;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    q35_text_plan_ready_ = false;
     q35_prompt_lane_ = cur_;
     q35_prompt_ids_ = tokens;
     q35_prompt_end_ = int(tokens.size());
@@ -1038,6 +1046,9 @@ void Engine::plan_prompt_arithmetic(const std::vector<int>& tokens) {
     }
     q35_planning_ = false;
     q35_prompt_end_ = int(tokens.size());
+    q35_text_plan_ready_ = images.empty();
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    std::fprintf(stderr, "35b: planned expert counts for %zu prompt tokens in %.3f s\n", tokens.size(), seconds);
 }
 #endif
 

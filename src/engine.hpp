@@ -352,6 +352,7 @@ private:
     static constexpr int q35_prompt_width = 512;
     int q35_prompt_end_ = 0, q35_prompt_lane_ = -1;
     bool q35_planning_ = false;
+    bool q35_text_plan_ready_ = false;
     std::vector<int> q35_prompt_ids_;
     void q35_check_prompt_tokens(const std::vector<int>& tokens) const;
     PromptArithmetic q35_prompt_arithmetic(int first, int rows, bool prefill) const;
