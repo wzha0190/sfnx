@@ -12,7 +12,12 @@
 // the history the window leaves when only its first n rows are kept (variant n - 1, for n < T).
 namespace {
 
-constexpr int GDN_Q = 4, GDN_QC = HS / GDN_Q, GDN_THREADS = GDN_QC * 4;
+#if FNX_35B
+// 8 blocks per value head -> 80-96 blocks on 80 V100 SMs; 16 coalesced columns x 8 parts = 128 threads, 16 state regs/thread.
+constexpr int GDN_Q = 8, GDN_QC = HS / GDN_Q, GDN_PARTS = 8, GDN_RP = HS / GDN_PARTS, GDN_THREADS = GDN_QC * GDN_PARTS;
+#else
+constexpr int GDN_Q = 4, GDN_QC = HS / GDN_Q, GDN_PARTS = 4, GDN_RP = HS / GDN_PARTS, GDN_THREADS = GDN_QC * GDN_PARTS;
+#endif
 
 // 2026-11-18: each compact update is [decay, key[HS], delta[HS]]
 // for one head and row, following one full checkpoint (row 0).
@@ -65,8 +70,13 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
     float* o_all = scratch + (size_t) r0 * nv * HS;
     float* sq_all = scratch + (size_t) MAXT * nv * HS + (size_t) r0 * GDN_Q;
     unsigned* counters = (unsigned*) (scratch + (size_t) MAXT * nv * HS + (size_t) nv * MAXT * GDN_Q) + (size_t) r0 * nv;
+#if FNX_35B
+    __shared__ float xs[2][T][HS];         // q, k after conv, silu and L2 norm (linear -> broadcast across coalesced half-warp)
+    __shared__ float pr[2][4][GDN_QC];     // cross-warp reduction across GDN_PARTS = 8 parts (slot 0: kvd, slot 1: at)
+#else
     // q, k after conv, silu and the L2 norm; element i at [i % 32][i / 32] (row r of part p: [r][p])
     __shared__ float xs[2][T][32][4];
+#endif
     __shared__ float vs[T][GDN_QC];        // this block's v columns after conv and silu
     __shared__ float red[GDN_THREADS / 32][2 * T];
     __shared__ float gates[T][2];          // per row: the decay exp(softplus(alpha + dt) * a), beta = sigmoid(b)
@@ -96,8 +106,13 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
         for (int t = 0; t < T; ++t) {
             const float x = w0 * win[t] + w1 * win[t + 1] + w2 * win[t + 2] + w3 * win[t + 3];
             const float y = x / (1.0f + __expf(-x));
+#if FNX_35B
+            if (part < 2) xs[part][t][i] = y;
+            else vs[t][i] = y;
+#else
             if (part < 2) xs[part][t][i % 32][i / 32] = y;
             else vs[t][i] = y;
+#endif
         }
         if (part == 2 || (s0 && qq == 0)) {
 #pragma unroll
@@ -116,8 +131,13 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
         float qv[T], kv[T], ss[2 * T];
 #pragma unroll
         for (int t = 0; t < T; ++t) {
+#if FNX_35B
+            qv[t] = xs[0][t][tid];
+            kv[t] = xs[1][t][tid];
+#else
             qv[t] = xs[0][t][tid % 32][tid / 32];
             kv[t] = xs[1][t][tid % 32][tid / 32];
+#endif
             ss[t] = wsum(qv[t] * qv[t]);
             ss[T + t] = wsum(kv[t] * kv[t]);
         }
@@ -133,12 +153,101 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
                 sq += red[w][t];
                 sk += red[w][T + t];
             }
+#if FNX_35B
+            xs[0][t][tid] = qv[t] * rsqrtf(sq + 1e-6f);
+            xs[1][t][tid] = kv[t] * rsqrtf(sk + 1e-6f);
+#else
             xs[0][t][tid % 32][tid / 32] = qv[t] * rsqrtf(sq + 1e-6f);
             xs[1][t][tid % 32][tid / 32] = kv[t] * rsqrtf(sk + 1e-6f);
+#endif
         }
     }
     __syncthreads();
     // ---- the delta rule over the rows
+#if FNX_35B
+    const int cl = tid & (GDN_QC - 1), part = tid >> 4, col = qq * GDN_QC + cl;
+    float* st = S + (size_t) lv * HS * HS + (size_t) part * GDN_RP * HS + col;
+    float s[GDN_RP];
+#pragma unroll
+    for (int r = 0; r < GDN_RP; ++r) s[r] = st[(size_t) r * HS];
+    const float scale = rsqrtf((float) HS);
+    float ov[T];
+#pragma unroll 1
+    for (int t = 0; t < T; ++t) {
+        const float gv = gates[t][0], bv = gates[t][1];
+        const float* kt = xs[1][t] + part * GDN_RP;
+        const float* qt = xs[0][t] + part * GDN_RP;
+        float kvd0 = 0.f, kvd1 = 0.f, kvd2 = 0.f, kvd3 = 0.f;
+#pragma unroll
+        for (int r = 0; r < GDN_RP; r += 4) {
+            kvd0 += s[r] * kt[r];
+            kvd1 += s[r + 1] * kt[r + 1];
+            kvd2 += s[r + 2] * kt[r + 2];
+            kvd3 += s[r + 3] * kt[r + 3];
+        }
+        float kvd = (kvd0 + kvd1) + (kvd2 + kvd3);
+        kvd += __shfl_xor_sync(0xffffffffu, kvd, 16);
+        if (lane < GDN_QC) pr[0][warp][cl] = kvd;
+        __syncthreads();
+        kvd = (pr[0][0][cl] + pr[0][1][cl]) + (pr[0][2][cl] + pr[0][3][cl]);
+        const float delta = (vs[t][cl] - gv * kvd) * bv;
+        const bool compact_row = gl.compact_snapshot && t > 0 && t < T - 1;
+        if (compact_row) {
+            float* u = snap + (size_t) nv * HS * HS + ((size_t) (t - 1) * nv + lv) * GDN_UPDATE;
+            if (qq == 0) {
+                if (tid == 0) u[0] = gv;
+                u[1 + tid] = xs[1][t][tid];
+            }
+            if (part == 0) u[1 + HS + col] = delta;
+        }
+        float at0 = 0.f, at1 = 0.f, at2 = 0.f, at3 = 0.f;
+#pragma unroll
+        for (int r = 0; r < GDN_RP; r += 4) {
+            if (gl.compact_snapshot) {
+                s[r] = gdn_update(s[r], gv, kt[r], delta);
+                s[r + 1] = gdn_update(s[r + 1], gv, kt[r + 1], delta);
+                s[r + 2] = gdn_update(s[r + 2], gv, kt[r + 2], delta);
+                s[r + 3] = gdn_update(s[r + 3], gv, kt[r + 3], delta);
+            } else {
+                s[r] = gv * s[r] + kt[r] * delta;
+                s[r + 1] = gv * s[r + 1] + kt[r + 1] * delta;
+                s[r + 2] = gv * s[r + 2] + kt[r + 2] * delta;
+                s[r + 3] = gv * s[r + 3] + kt[r + 3] * delta;
+            }
+            at0 += s[r] * qt[r];
+            at1 += s[r + 1] * qt[r + 1];
+            at2 += s[r + 2] * qt[r + 2];
+            at3 += s[r + 3] * qt[r + 3];
+        }
+        float at = (at0 + at1) + (at2 + at3);
+        at += __shfl_xor_sync(0xffffffffu, at, 16);
+        if (lane < GDN_QC) pr[1][warp][cl] = at;
+        __syncthreads();
+        at = (pr[1][0][cl] + pr[1][1][cl]) + (pr[1][2][cl] + pr[1][3][cl]);
+        ov[t] = at * scale;
+        if (t < T - 1 && (!(gl.first_snapshot || gl.compact_snapshot) || t == 0)) {
+            float* sp = snap + (size_t) t * nv * HS * HS + (st - S);
+#pragma unroll
+            for (int r = 0; r < GDN_RP; ++r) sp[(size_t) r * HS] = s[r];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < GDN_RP; ++r) st[(size_t) r * HS] = s[r];
+    // ---- this block's outputs and square sums: part == 0 is lanes 0..15 of warp 0 -> single half-warp shuffle!
+    if (part == 0) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float v = ov[t];
+            o_all[(size_t) t * nv * HS + lv * HS + col] = v;
+            float ss = v * v;
+            ss += __shfl_xor_sync(0xffffu, ss, 8);
+            ss += __shfl_xor_sync(0xffffu, ss, 4);
+            ss += __shfl_xor_sync(0xffffu, ss, 2);
+            ss += __shfl_xor_sync(0xffffu, ss, 1);
+            if (cl == 0) sq_all[((size_t) lv * MAXT + t) * GDN_Q + qq] = ss;
+        }
+    }
+#else
     const int cl = tid >> 2, part = tid & 3, col = qq * GDN_QC + cl;
     float* st = S + (size_t) lv * HS * HS + (size_t) part * 32 * HS + col;
     float s[32];
@@ -225,6 +334,7 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
             sq_all[((size_t) lv * MAXT + tid) * GDN_Q + qq] = v;
         }
     }
+#endif
     // ---- the head's last block: gated RMS norm and q8_1 for all HS columns
     __shared__ bool last;
     __threadfence();
@@ -236,7 +346,10 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
     for (int w = warp; w < 4 * T; w += GDN_THREADS / 32) {
         const int t = w / 4, b = w % 4, c = b * 32 + lane;
         const volatile float* sqv = sq_all + ((size_t) lv * MAXT + t) * GDN_Q;
-        const float ms = (sqv[0] + sqv[1] + sqv[2] + sqv[3]) / (float) HS;
+        float sq_sum = 0.f;
+#pragma unroll
+        for (int q = 0; q < GDN_Q; ++q) sq_sum += sqv[q];
+        const float ms = sq_sum / (float) HS;
         const float v = ((const volatile float*) o_all)[(size_t) t * nv * HS + lv * HS + c];
         const float z = qkvz[(size_t) t * row_stride + ch + lv * HS + c];
 #if FNX_27B   // the 27B gates with silu(z), Flash-Next with sigmoid(z)

@@ -109,16 +109,28 @@ __device__ __forceinline__ float rs_of(const HcArgs& a, int k, int c) {
 }
 
 // the up part's arrays (after the second barrier) in the down part's xs (done before the first): 16 rows fit 48 KB
-template <int T> struct HcUp {
-#if FNX_35B
-    float lo[T][LR];
-#else
+template <int T, bool Q8> struct HcUp;
+template <int T> struct HcUp<T, true> {
     int8_t lq[T][LR];
     float ld[T][LR / 32];
-#endif
     float rs[T][HC];
     float ms[T][H_UPC];
     float gs[T][HC][H_UPC];
+};
+template <int T> struct HcUp<T, false> {
+    float lo[T][LR];
+    float rs[T][HC];
+    float ms[T][H_UPC];
+    float gs[T][HC][H_UPC];
+};
+
+template <int T, bool Q8> struct HcXq {
+    int8_t q[1][1];
+    float d[1][1];
+};
+template <int T> struct HcXq<T, true> {
+    int8_t q[T][H_SL];
+    float d[T][H_SL / 32];
 };
 
 // ONE: one grid barrier instead of two: after it every block makes the whole of lo itself (the same sums in the same
@@ -127,22 +139,13 @@ template <int T> struct HcUp {
 // WALK: the grid is short of H_BLOCKS and each block takes the shares vb = blockIdx.x + k * gridDim.x in turn; else
 // vb = blockIdx.x alone, without the loops (the walk costs a register over the 79 of 80 SMs' form, and a stack slot at
 // T = 15)
-template <int T, bool ONE, bool WALK>
+template <int T, bool ONE, bool WALK, bool Q8>
 __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
-    static_assert(sizeof(HcUp<T>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
+    static_assert(sizeof(HcUp<T, Q8>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
     __shared__ __align__(16) float xs[T][H_SL];
-#if !FNX_35B
-    __shared__ __align__(16) int8_t xq[T][H_SL];
-    __shared__ float xd[T][H_SL / 32];
-#endif
+    __shared__ __align__(16) HcXq<T, Q8> xqs;
     __shared__ float red[T][H_DT / 32];
-    HcUp<T>& up = *reinterpret_cast<HcUp<T>*>(&xs[0][0]);
-#if FNX_35B
-    auto& lo = up.lo;
-#else
-    auto& lq = up.lq;
-    auto& ld = up.ld;
-#endif
+    HcUp<T, Q8>& up = *reinterpret_cast<HcUp<T, Q8>*>(&xs[0][0]);
     auto& rs = up.rs;
     auto& ms = up.ms;
     auto& gs = up.gs;
@@ -180,13 +183,13 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         for (int w = 0; w < H_DT / 32; ++w) v += red[t][w];
         a.ssp[(size_t) t * H_NS + s] = v;
     }
-#if !FNX_35B
-    for (int q = warp; q < T * (H_SL / 32); q += H_DT / 32) {
-        const int k = q / (H_SL / 32), blk = q % (H_SL / 32);
-        q8_block(xs[k][blk * 32 + lane], &xq[k][blk * 32], &xd[k][blk]);
+    if constexpr (Q8) {
+        for (int q = warp; q < T * (H_SL / 32); q += H_DT / 32) {
+            const int k = q / (H_SL / 32), blk = q % (H_SL / 32);
+            q8_block(xs[k][blk * 32 + lane], &xqs.q[k][blk * 32], &xqs.d[k][blk]);
+        }
+        __syncthreads();
     }
-    __syncthreads();
-#endif
     {
         constexpr int NQ = H_SL / 8 / H_TPRD;
         const int j = t % H_TPRD, row = grp * H_RPG + t / H_TPRD;
@@ -199,54 +202,81 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                           (H_ROWS * H_TPRD) % 32 == 0, "whole down warps");
         // the thread's weights to registers, then one pass per row t (rolled: unrolled over T the kernel is tens of KB
         // of code, fetched cold at every launch)
-#if !FNX_35B
-        if (live && row < LR) {
-            const uint2* w2 = reinterpret_cast<const uint2*>(a.w_down.q + (size_t) row * D + col0);
-            const uint16_t* wd = a.w_down.d + ((size_t) row * D + col0) / 32;
-            uint2 u[NQ];
-            float sc[NQ];
+        if constexpr (Q8) {
+            if (live && row < LR) {
+                // 128-bit coalesced uint4 loads: 4 x uint4 (64B) + 4 scales per lane instead of 8 x uint2 + 8 scales!
+                constexpr int NQ4 = H_SL / 16 / H_TPRD;
+                const uint4* w4 = reinterpret_cast<const uint4*>(a.w_down.q + (size_t) row * D + col0);
+                const uint16_t* wd = a.w_down.d + ((size_t) row * D + col0) / 32;
+                uint4 u[NQ4];
+                float sc[NQ4];
 #pragma unroll
-            for (int q = 0; q < NQ; ++q) {
-                u[q] = __ldg(w2 + q * H_TPRD + j);
-                sc[q] = f16(__ldg(wd + (q * H_TPRD + j) / 4));
-            }
-#pragma unroll 1
-            for (int k = 0; k < T; ++k) {
-                float acc = 0.f;
-#pragma unroll
-                for (int q = 0; q < NQ; ++q) {
-                    const int ch = q * H_TPRD + j;
-                    acc = fmaf(sc[q] * xd[k][ch / 4], (float) dot8i(u[q], *reinterpret_cast<const int2*>(&xq[k][ch * 8])), acc);
+                for (int q = 0; q < NQ4; ++q) {
+                    const int ch16 = q * H_TPRD + j;
+                    u[q] = __ldg(w4 + ch16);
+                    sc[q] = f16(__ldg(wd + (ch16 >> 1)));
                 }
-                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-                if (j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
+#pragma unroll 1
+                for (int k = 0; k < T; ++k) {
+                    float acc = 0.f;
+#pragma unroll
+                    for (int q = 0; q < NQ4; ++q) {
+                        const int ch16 = q * H_TPRD + j;
+                        const int4 xv = *reinterpret_cast<const int4*>(&xqs.q[k][ch16 * 16]);
+                        int d = __dp4a((int) u[q].x, xv.x, 0);
+                        d = __dp4a((int) u[q].y, xv.y, d);
+                        d = __dp4a((int) u[q].z, xv.z, d);
+                        d = __dp4a((int) u[q].w, xv.w, d);
+                        acc = fmaf(sc[q] * xqs.d[k][ch16 >> 1], (float) d, acc);
+                    }
+                    for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                    if (j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
+                }
+            } else if (live) {
+                const uint4* w4 = reinterpret_cast<const uint4*>(a.w_inj + (size_t) (row - LR) * D + col0);
+                uint4 u[NQ];
+#pragma unroll
+                for (int q = 0; q < NQ; ++q) u[q] = __ldg(w4 + q * H_TPRD + j);
+#pragma unroll 1
+                for (int k = 0; k < T; ++k) {
+                    float acc = 0.f;
+#pragma unroll
+                    for (int q = 0; q < NQ; ++q) {
+                        const int ch = q * H_TPRD + j;
+                        const uint16_t* hh = reinterpret_cast<const uint16_t*>(&u[q]);
+                        const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
+                        const float4 x1 = *reinterpret_cast<const float4*>(&xs[k][ch * 8 + 4]);
+                        acc += bf(hh[0]) * x0.x + bf(hh[1]) * x0.y + bf(hh[2]) * x0.z + bf(hh[3]) * x0.w + bf(hh[4]) * x1.x +
+                               bf(hh[5]) * x1.y + bf(hh[6]) * x1.z + bf(hh[7]) * x1.w;
+                    }
+                    for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                    if (j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
+                }
             }
-        } else
-#endif
-        if (live) {
+        } else {
 #if FNX_35B
-            const uint4* w4 = reinterpret_cast<const uint4*>(a.w_down.bf16 + (size_t) row * D + col0);
-#else
-            const uint4* w4 = reinterpret_cast<const uint4*>(a.w_inj + (size_t) (row - LR) * D + col0);
-#endif
-            uint4 u[NQ];
+            if (live) {
+                const uint4* w4 = reinterpret_cast<const uint4*>(a.w_down.bf16 + (size_t) row * D + col0);
+                uint4 u[NQ];
 #pragma unroll
-            for (int q = 0; q < NQ; ++q) u[q] = __ldg(w4 + q * H_TPRD + j);
+                for (int q = 0; q < NQ; ++q) u[q] = __ldg(w4 + q * H_TPRD + j);
 #pragma unroll 1
-            for (int k = 0; k < T; ++k) {
-                float acc = 0.f;
+                for (int k = 0; k < T; ++k) {
+                    float acc = 0.f;
 #pragma unroll
-                for (int q = 0; q < NQ; ++q) {
-                    const int ch = q * H_TPRD + j;
-                    const uint16_t* hh = reinterpret_cast<const uint16_t*>(&u[q]);
-                    const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
-                    const float4 x1 = *reinterpret_cast<const float4*>(&xs[k][ch * 8 + 4]);
-                    acc += bf(hh[0]) * x0.x + bf(hh[1]) * x0.y + bf(hh[2]) * x0.z + bf(hh[3]) * x0.w + bf(hh[4]) * x1.x +
-                           bf(hh[5]) * x1.y + bf(hh[6]) * x1.z + bf(hh[7]) * x1.w;
+                    for (int q = 0; q < NQ; ++q) {
+                        const int ch = q * H_TPRD + j;
+                        const uint16_t* hh = reinterpret_cast<const uint16_t*>(&u[q]);
+                        const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
+                        const float4 x1 = *reinterpret_cast<const float4*>(&xs[k][ch * 8 + 4]);
+                        acc += bf(hh[0]) * x0.x + bf(hh[1]) * x0.y + bf(hh[2]) * x0.z + bf(hh[3]) * x0.w + bf(hh[4]) * x1.x +
+                               bf(hh[5]) * x1.y + bf(hh[6]) * x1.z + bf(hh[7]) * x1.w;
+                    }
+                    for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                    if (j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
                 }
-                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-                if (j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
             }
+#endif
         }
     }
     } while (WALK && (vb += grid) < H_BLOCKS);
@@ -254,30 +284,28 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     // block's first share's are in flight through the reduction (nothing reads them before the barrier, so nothing
     // waits for them); a later share's load after the last share's up part
     const int uj = t % H_TPRU, udd = t / H_TPRU;
-    const bool ulive = t < H_UPC * H_TPRU && uj < (FNX_35B ? H_TPRU : H_UB);
+    const bool ulive = t < H_UPC * H_TPRU && uj < (Q8 ? H_UB : H_TPRU);
     static_assert(H_UPC * H_TPRU < H_DT, "the block's last thread has no up lane (it runs the grid barrier)");
-#if FNX_35B
-    static_assert(LR % H_TPRU == 0 && LR / H_TPRU == 16, "BF16 up load width");
-    uint4 wbf[HC][2] = {};
-#else
-    uint4 wq[HC][2] = {};
+    uint4 wup[HC][2] = {};
     uint16_t wsh[HC] = {};
-#endif
     const auto load_up = [&](int vb) {
         if (ulive)
 #pragma unroll
             for (int cc = 0; cc < HC; ++cc) {
                 const size_t urow = (size_t) cc * N + vb * H_UPC + udd;
+                if constexpr (Q8) {
+                    const uint4* wp = reinterpret_cast<const uint4*>(a.w_up.q + urow * LR + uj * 32);
+                    wup[cc][0] = __ldg(wp);
+                    wup[cc][1] = __ldg(wp + 1);
+                    wsh[cc] = __ldg(a.w_up.d + urow * (LR / 32) + uj);
+                } else {
 #if FNX_35B
-                const uint4* wp = reinterpret_cast<const uint4*>(a.w_up.bf16 + urow * LR + uj * 16);
-                wbf[cc][0] = __ldg(wp);
-                wbf[cc][1] = __ldg(wp + 1);
-#else
-                const uint4* wp = reinterpret_cast<const uint4*>(a.w_up.q + urow * LR + uj * 32);
-                wq[cc][0] = __ldg(wp);
-                wq[cc][1] = __ldg(wp + 1);
-                wsh[cc] = __ldg(a.w_up.d + urow * (LR / 32) + uj);
+                    static_assert(LR % H_TPRU == 0 && LR / H_TPRU == 16, "BF16 up load width");
+                    const uint4* wp = reinterpret_cast<const uint4*>(a.w_up.bf16 + urow * LR + uj * 16);
+                    wup[cc][0] = __ldg(wp);
+                    wup[cc][1] = __ldg(wp + 1);
 #endif
+                }
             }
     };
     load_up(blockIdx.x);
@@ -299,11 +327,11 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                 for (int ss = 0; ss < H_SPS; ++ss) p += pv[cc * H_SPS + ss];
                 sum = fmaf(rs[k][cc], p, sum);
             }
-#if FNX_35B
-            lo[k][r] = silu_(sum / (float) HC);
-#else
-            q8_block(silu_(sum / (float) HC), &lq[k][r & ~31], &ld[k][r / 32]);
-#endif
+            if constexpr (Q8) {
+                q8_block(silu_(sum / (float) HC), &up.lq[k][r & ~31], &up.ld[k][r / 32]);
+            } else {
+                up.lo[k][r] = silu_(sum / (float) HC);
+            }
         }
         if (blockIdx.x == 0 && a.w_inj && warp < T && lane < HC) {
             const int k = warp, r = LR + lane;
@@ -346,23 +374,23 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             if (inj_item) {
                 if (active) a.inject[k * HC + lane] = sum;
             } else {
-#if FNX_35B
-                a.lod[k * LR + r] = silu_(sum / (float) HC);
-#else
-                q8_block(silu_(sum / (float) HC), a.loq + k * LR + (r & ~31), a.lod + k * (LR / 32) + r / 32);
-#endif
+                if constexpr (Q8) {
+                    q8_block(silu_(sum / (float) HC), a.loq + k * LR + (r & ~31), a.lod + k * (LR / 32) + r / 32);
+                } else {
+                    a.lod[k * LR + r] = silu_(sum / (float) HC);
+                }
             }
         }
     }
     grid_sync(a.bar, a.err, grid);
     // ---------------- up
     if (t < T * HC) rs[t / HC][t % HC] = rs_of(a, t / HC, t % HC);
-#if FNX_35B
-    for (int e = t; e < T * LR; e += H_DT) lo[e / LR][e % LR] = __ldcg(a.lod + e);
-#else
-    for (int e = t; e < T * LR / 4; e += H_DT) reinterpret_cast<int*>(&lq[0][0])[e] = __ldcg(reinterpret_cast<const int*>(a.loq) + e);
-    for (int e = t; e < T * (LR / 32); e += H_DT) ld[e / (LR / 32)][e % (LR / 32)] = __ldcg(a.lod + e);
-#endif
+    if constexpr (Q8) {
+        for (int e = t; e < T * LR / 4; e += H_DT) reinterpret_cast<int*>(&up.lq[0][0])[e] = __ldcg(reinterpret_cast<const int*>(a.loq) + e);
+        for (int e = t; e < T * (LR / 32); e += H_DT) up.ld[e / (LR / 32)][e % (LR / 32)] = __ldcg(a.lod + e);
+    } else {
+        for (int e = t; e < T * LR; e += H_DT) up.lo[e / LR][e % LR] = __ldcg(a.lod + e);
+    }
     __syncthreads();
     }
     // ---------------- up, share vb = 32 columns b
@@ -372,40 +400,41 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         __syncthreads();   // the last share is done with gs / ms
         load_up(vb);
     }
-#if !FNX_35B
     float wsc[HC];
+    if constexpr (Q8) {
 #pragma unroll
-    for (int cc = 0; cc < HC; ++cc) wsc[cc] = ulive ? f16(wsh[cc]) : 0.f;
-#endif
+        for (int cc = 0; cc < HC; ++cc) wsc[cc] = ulive ? f16(wsh[cc]) : 0.f;
+    }
     // one pass per row k, rolled (see the down part): the lane's block of lo against its block of each stream's row
 #pragma unroll 1
     for (int k = 0; k < T; ++k) {
-#if !FNX_35B
-        const int4* xp = reinterpret_cast<const int4*>(&lq[k][(ulive ? uj : 0) * 32]);
-        const int4 x0 = xp[0], x1 = xp[1];
-        const float dl = ld[k][ulive ? uj : 0];
-#endif
         float acc[HC];
+        if constexpr (Q8) {
+            const int4* xp = reinterpret_cast<const int4*>(&up.lq[k][(ulive ? uj : 0) * 32]);
+            const int4 x0 = xp[0], x1 = xp[1];
+            const float dl = up.ld[k][ulive ? uj : 0];
 #pragma unroll
-        for (int cc = 0; cc < HC; ++cc) {
-#if FNX_35B
-            const uint16_t* w = reinterpret_cast<const uint16_t*>(&wbf[cc][0]);
-            float sum = 0.f;
+            for (int cc = 0; cc < HC; ++cc) {
+                const uint4 w0 = wup[cc][0], w1 = wup[cc][1];
+                int sacc = __dp4a((int) w0.x, x0.x, 0);
+                sacc = __dp4a((int) w0.y, x0.y, sacc);
+                sacc = __dp4a((int) w0.z, x0.z, sacc);
+                sacc = __dp4a((int) w0.w, x0.w, sacc);
+                sacc = __dp4a((int) w1.x, x1.x, sacc);
+                sacc = __dp4a((int) w1.y, x1.y, sacc);
+                sacc = __dp4a((int) w1.z, x1.z, sacc);
+                sacc = __dp4a((int) w1.w, x1.w, sacc);
+                acc[cc] = wsc[cc] * dl * (float) sacc;
+            }
+        } else {
 #pragma unroll
-            for (int i = 0; i < 16; ++i) sum = fmaf(bf(w[i]), lo[k][uj * 16 + i], sum);
-            acc[cc] = sum;
-#else
-            const uint4 w0 = wq[cc][0], w1 = wq[cc][1];
-            int sacc = __dp4a((int) w0.x, x0.x, 0);
-            sacc = __dp4a((int) w0.y, x0.y, sacc);
-            sacc = __dp4a((int) w0.z, x0.z, sacc);
-            sacc = __dp4a((int) w0.w, x0.w, sacc);
-            sacc = __dp4a((int) w1.x, x1.x, sacc);
-            sacc = __dp4a((int) w1.y, x1.y, sacc);
-            sacc = __dp4a((int) w1.z, x1.z, sacc);
-            sacc = __dp4a((int) w1.w, x1.w, sacc);
-            acc[cc] = wsc[cc] * dl * (float) sacc;
-#endif
+            for (int cc = 0; cc < HC; ++cc) {
+                const uint16_t* w = reinterpret_cast<const uint16_t*>(&wup[cc][0]);
+                float sum = 0.f;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) sum = fmaf(bf(w[i]), up.lo[k][uj * 16 + i], sum);
+                acc[cc] = sum;
+            }
         }
 #pragma unroll
         for (int cc = 0; cc < HC; ++cc) {
@@ -457,16 +486,26 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
 }
 
 // one: k_hc's one-barrier form (built for windows of up to 8 rows); grid: the card's, from hc_prepare
-template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid) {
+template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid, bool q8 = true) {
     if constexpr (T <= 8) {
         if (one) {
-            if (grid < H_BLOCKS) k_hc<T, true, true><<<grid, H_DT, 0, st>>>(a);
-            else k_hc<T, true, false><<<grid, H_DT, 0, st>>>(a);
+            if (q8) {
+                if (grid < H_BLOCKS) k_hc<T, true, true, true><<<grid, H_DT, 0, st>>>(a);
+                else k_hc<T, true, false, true><<<grid, H_DT, 0, st>>>(a);
+            } else {
+                if (grid < H_BLOCKS) k_hc<T, true, true, false><<<grid, H_DT, 0, st>>>(a);
+                else k_hc<T, true, false, false><<<grid, H_DT, 0, st>>>(a);
+            }
             return;
         }
     }
-    if (grid < H_BLOCKS) k_hc<T, false, true><<<grid, H_DT, 0, st>>>(a);
-    else k_hc<T, false, false><<<grid, H_DT, 0, st>>>(a);
+    if (q8) {
+        if (grid < H_BLOCKS) k_hc<T, false, true, true><<<grid, H_DT, 0, st>>>(a);
+        else k_hc<T, false, false, true><<<grid, H_DT, 0, st>>>(a);
+    } else {
+        if (grid < H_BLOCKS) k_hc<T, false, true, false><<<grid, H_DT, 0, st>>>(a);
+        else k_hc<T, false, false, false><<<grid, H_DT, 0, st>>>(a);
+    }
 }
 
 }  // namespace

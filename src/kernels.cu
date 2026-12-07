@@ -482,7 +482,7 @@ __global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* k
 // [0, pos0 + t] (len: the context over ATT_SPLITS, rounded up to ATT_CH) in chunks of ATT_CH, for the local q heads
 // of that KV head, with an online softmax; it writes each head's running max, sum and HD accumulators. The combine
 // (block per local head and row) weighs the splits by exp(max_s - max), divides, and applies sigmoid(gate).
-constexpr int ATT_SPLITS = 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK, ATT_CAP = Q_CARD_CAP;
+constexpr int ATT_SPLITS = FNX_35B ? 32 : 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK, ATT_CAP = Q_CARD_CAP;
 constexpr int ATT_ROWS = 64;   // rows the attention's scratch and merge ring hold (a prompt group; windows use MAXT)
 struct AttPart {
     float m, z;
@@ -507,7 +507,11 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
     // the local q heads of KV head kv0 + kvl: global heads [(kv0 + kvl) * QPK, + QPK) within [q0, q0 + nq)
     const int g0 = max(q0, (kv0 + kvl) * ATT_QPK), g1 = min(q0 + nq, (kv0 + kvl + 1) * ATT_QPK);
     const int h0 = g0 - q0, nh = g1 - g0;
+#if FNX_35B
+    const int len = (ctx + ATT_SPLITS - 1) / ATT_SPLITS;
+#else
     const int len = ((ctx + ATT_SPLITS - 1) / ATT_SPLITS + ATT_CH - 1) / ATT_CH * ATT_CH;
+#endif
     const int p0 = s * len, p1 = min(ctx, p0 + len);
     // 2026-11-18: an empty split's consumers read only its marker.
     // Leave its accumulator untouched and skip the shared-memory setup.
@@ -518,6 +522,123 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
         }
         return;
     }
+#if FNX_35B
+    __shared__ __align__(16) __half qh[16][HD + 8];
+    __shared__ __align__(16) __half kk[ATT_CH][HD + 8];
+    __shared__ __align__(16) float ps[4][16][32];
+    __shared__ float e[ATT_MAXH][ATT_CH];
+    __shared__ float scale[ATT_MAXH];
+    for (int k = i; k < 16 * HD; k += HD) {
+        const int h = k / HD, d = k % HD;
+        qh[h][d] = h < nh ? __float2half_rn(qg[((size_t) t * nq + h0 + h) * 2 * HD + d]) : __ushort_as_half(0);
+    }
+    constexpr int HPW = (ATT_MAXH + HD / 32 - 1) / (HD / 32);
+    float m[HPW], z[HPW];
+#pragma unroll
+    for (int k = 0; k < HPW; ++k) {
+        m[k] = -INFINITY;
+        z[k] = 0.f;
+    }
+    float acc[ATT_MAXH] = {};
+    __syncthreads();
+    const float inv_sqrt_hd = rsqrtf((float) HD);
+    const int d_off = lane * 8;   // 1 warp loads one full 256-half (512B) K or V row via 128-bit LDG.E.128!
+    __shared__ int spos[ATT_CH];
+#pragma unroll 1
+    for (int c0 = p0; c0 < p1; c0 += ATT_CH) {
+        const int np = min(ATT_CH, p1 - c0);
+        if (i < np) spos[i] = list ? list[c0 + i] : c0 + i;
+        __syncthreads();
+#pragma unroll
+        for (int step = 0; step < ATT_CH / 8; ++step) {
+            const int pp = step * 8 + warp;
+            if (pp < np) {
+                const int pos = spos[pp];
+                if (g.q8) {
+                    const size_t base = kvq_row(g, pos) + (size_t) kvl * HD + d_off;
+                    const float sc = __half2float(kc[kvq_scale(g, pos) + ((size_t) kvl * HD + d_off) / KV8_GROUP]);
+                    __half tmp[8];
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) tmp[u] = __float2half_rn(reinterpret_cast<const int8_t*>(kc)[base + u] * sc);
+                    *reinterpret_cast<uint4*>(&kk[pp][d_off]) = *reinterpret_cast<const uint4*>(tmp);
+                } else {
+                    const size_t r = kvp_row(g, pos) + (size_t) kvl * HD + d_off;
+                    *reinterpret_cast<uint4*>(&kk[pp][d_off]) = __ldg(reinterpret_cast<const uint4*>(kc + r));
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&kk[pp][d_off]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+        // Volta FP16 Tensor Core Q * K^T (FP32 accumulation): 8 warps = 4 d-slices x 2 key-tiles (4 WMMA ops/warp!)
+        {
+            using namespace nvcuda;
+            const int ds = warp >> 1;
+            const int kt = warp & 1;
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fc;
+            wmma::fill_fragment(fc, 0.f);
+#pragma unroll
+            for (int step = 0; step < 4; ++step) {
+                const int d0 = ds * 64 + step * 16;
+                wmma::load_matrix_sync(fa, &qh[0][d0], HD + 8);
+                wmma::load_matrix_sync(fb, &kk[kt * 16][d0], HD + 8);
+                wmma::mma_sync(fc, fa, fb, fc);
+            }
+            wmma::store_matrix_sync(&ps[ds][0][kt * 16], fc, 32, wmma::mem_row_major);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < HPW; ++k) {
+            const int hh = warp + k * (HD / 32);
+            if (hh >= nh) break;
+            const float sacc = lane < np
+                ? ((ps[0][hh][lane] + ps[1][hh][lane]) + (ps[2][hh][lane] + ps[3][hh][lane]))
+                : 0.f;
+            const float sv = lane < np ? sacc * inv_sqrt_hd : -INFINITY;
+            const float mn = fmaxf(m[k], wmax(sv));
+            const float w = sv == -INFINITY ? 0.f : __expf(sv - mn);
+            const float sc = m[k] == -INFINITY ? 0.f : __expf(m[k] - mn);
+            z[k] = z[k] * sc + wsum(w);
+            m[k] = mn;
+            e[hh][lane] = w;
+            if (lane == 0) scale[hh] = sc;
+        }
+        __syncthreads();
+        // Reuse kk for V via 4 x LDG.E.128 (eliminates vr[32] register pressure and 32 x 16-bit loads!)
+#pragma unroll
+        for (int step = 0; step < ATT_CH / 8; ++step) {
+            const int pp = step * 8 + warp;
+            if (pp < np) {
+                const int pos = spos[pp];
+                if (g.q8) {
+                    const size_t base = kvq_row(g, pos) + (size_t) kvl * HD + d_off;
+                    const float sc = __half2float(vc[kvq_scale(g, pos) + ((size_t) kvl * HD + d_off) / KV8_GROUP]);
+                    __half tmp[8];
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) tmp[u] = __float2half_rn(reinterpret_cast<const int8_t*>(vc)[base + u] * sc);
+                    *reinterpret_cast<uint4*>(&kk[pp][d_off]) = *reinterpret_cast<const uint4*>(tmp);
+                } else {
+                    const size_t r = kvp_row(g, pos) + (size_t) kvl * HD + d_off;
+                    *reinterpret_cast<uint4*>(&kk[pp][d_off]) = __ldg(reinterpret_cast<const uint4*>(vc + r));
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int hh = 0; hh < ATT_MAXH; ++hh)
+            if (hh < nh) acc[hh] *= scale[hh];
+#pragma unroll 4
+        for (int pp = 0; pp < np; ++pp) {
+            const float vp = __half2float(kk[pp][i]);
+#pragma unroll
+            for (int hh = 0; hh < ATT_MAXH; ++hh)
+                if (hh < nh) acc[hh] = fmaf(e[hh][pp], vp, acc[hh]);
+        }
+        __syncthreads();
+    }
+#else
     __shared__ float q[ATT_MAXH][HD];
     __shared__ float kk[ATT_CH][HD + 1];
     __shared__ float e[ATT_MAXH][ATT_CH];
@@ -557,8 +678,10 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
             const int hh = warp + k * (HD / 32);
             if (hh >= nh) break;
             float sacc = 0.f;
+            if (lane < np) {
 #pragma unroll 8
-            for (int d = 0; d < HD; ++d) sacc = fmaf(q[hh][d], kk[lane][d], sacc);
+                for (int d = 0; d < HD; ++d) sacc = fmaf(q[hh][d], kk[lane][d], sacc);
+            }
             const float sv = lane < np ? sacc * rsqrtf((float) HD) : -INFINITY;
             const float mn = fmaxf(m[k], wmax(sv));
             const float w = sv == -INFINITY ? 0.f : __expf(sv - mn);
@@ -578,6 +701,7 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
             for (int hh = 0; hh < ATT_MAXH; ++hh)
                 if (hh < nh) acc[hh] = fmaf(e[hh][pp], vr[pp], acc[hh]);
     }
+#endif
 #pragma unroll
     for (int hh = 0; hh < ATT_MAXH; ++hh) {
         if (hh >= nh) break;
@@ -1452,6 +1576,9 @@ void q35_ff_half(const float* gu, uint16_t* h, int live, int padded, int at, int
 
 #endif
 #if FNX_KPART == 1
+#if FNX_35B
+#include "q35_fast_gemv.cuh"
+#endif
 namespace {
 template <ggml_type type>
 void mmvq_t(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int njobs_max, const void* y, float* out,
@@ -1485,6 +1612,164 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
     }
     ck_launch("mmvq");
 }
+
+#if FNX_35B
+void q35_dense_fast(const DW& W, const void* y, float* out, int T, void* st,
+                    const float* ab_W, const float* ab_x, float* ab_out, int ab_rows) {
+    cudaStream_t s = (cudaStream_t) st;
+    if (W.n_in <= 0 || W.n_in % 256 || !W.p || W.ep)
+        throw std::runtime_error("q35_dense_fast: unexpected matrix layout");
+    const bool is_q4 = W.type == T_Q4_K;
+    if (!is_q4 && W.type != T_Q6_K)
+        throw std::runtime_error("q35_dense_fast: unsupported weight type");
+    const auto* wp = (const uint8_t*) W.p;
+    const auto* yp = (const block_q8_1*) y;
+    const int y_stride = W.n_in / 32;
+    const bool wide = W.n_out <= 8192;
+    const int q_blocks = is_q4 ? (wide ? (W.n_out + 15) / 16 : (W.n_out + 31) / 32) : (W.n_out + 15) / 16;
+    const int ab_blocks = (ab_W && ab_rows > 0) ? (ab_rows + 7) / 8 : 0;
+    const int grid = q_blocks + ab_blocks;
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        const int n = std::min(8, T - t0);
+        const block_q8_1* yt = yp + (size_t) t0 * y_stride;
+        float* ot = out + (size_t) t0 * W.n_out;
+        const float* axt = ab_x ? ab_x + (size_t) t0 * N : nullptr;
+        float* aot = ab_out ? ab_out + (size_t) t0 * ab_rows : nullptr;
+#define FNX_Q35_DF(tt)                                                                                                      \
+    if (is_q4) {                                                                                                            \
+        if (wide) k_q35_dense_q4k<tt, 16><<<grid, 256, 0, s>>>(wp, W.n_out, W.n_in, yt, ot, q_blocks, ab_W, axt, aot, ab_rows); \
+        else k_q35_dense_q4k<tt, 8><<<grid, 256, 0, s>>>(wp, W.n_out, W.n_in, yt, ot, q_blocks, ab_W, axt, aot, ab_rows);   \
+    } else {                                                                                                                \
+        k_q35_dense_q6k<tt, 16><<<grid, 256, 0, s>>>(wp, W.n_out, W.n_in, yt, ot, q_blocks, ab_W, axt, aot, ab_rows);       \
+    }
+        switch (n) {
+            case 1: FNX_Q35_DF(1); break;
+            case 2: FNX_Q35_DF(2); break;
+            case 3: FNX_Q35_DF(3); break;
+            case 4: FNX_Q35_DF(4); break;
+            case 5: FNX_Q35_DF(5); break;
+            case 6: FNX_Q35_DF(6); break;
+            case 7: FNX_Q35_DF(7); break;
+            case 8: FNX_Q35_DF(8); break;
+            default: throw std::runtime_error("q35_dense_fast: T out of range");
+        }
+#undef FNX_Q35_DF
+    }
+    ck_launch("q35_dense_fast");
+}
+
+void q35_qkv_fast(const DW& wq, const DW& wk, const DW& wv, const void* y, float* qg, float* k, float* v, int T, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    const int ncols = wq.n_in;
+    const int b0 = 0;
+    const int b1 = (wq.n_out + 15) / 16;
+    const int b2 = b1 + (wk.n_out + 15) / 16;
+    const int grid = b2 + (wv.n_out + 15) / 16;
+    const auto* yp = (const block_q8_1*) y;
+    const int y_stride = ncols / 32;
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        const int n = std::min(8, T - t0);
+        const Q35Seg s0{(const uint8_t*) wq.p, qg + (size_t) t0 * wq.n_out, wq.n_out, b0, wq.type == T_Q4_K};
+        const Q35Seg s1{(const uint8_t*) wk.p, k  + (size_t) t0 * wk.n_out, wk.n_out, b1, wk.type == T_Q4_K};
+        const Q35Seg s2{(const uint8_t*) wv.p, v  + (size_t) t0 * wv.n_out, wv.n_out, b2, wv.type == T_Q4_K};
+        const block_q8_1* yt = yp + (size_t) t0 * y_stride;
+#define FNX_Q35_QKV(tt) k_q35_qkv_fast<tt><<<grid, 256, 0, s>>>(s0, s1, s2, ncols, yt)
+        switch (n) {
+            case 1: FNX_Q35_QKV(1); break;
+            case 2: FNX_Q35_QKV(2); break;
+            case 3: FNX_Q35_QKV(3); break;
+            case 4: FNX_Q35_QKV(4); break;
+            case 5: FNX_Q35_QKV(5); break;
+            case 6: FNX_Q35_QKV(6); break;
+            case 7: FNX_Q35_QKV(7); break;
+            case 8: FNX_Q35_QKV(8); break;
+            default: throw std::runtime_error("q35_qkv_fast: T out of range");
+        }
+#undef FNX_Q35_QKV
+    }
+    ck_launch("q35_qkv_fast");
+}
+
+void q35_ssm_out_fast(const DW& W, const void* y, const int* pack32, int live_cols, float* out, int T, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    if (W.type != T_Q4_K || !W.p || W.ep || W.n_in % 256 || live_cols % 32)
+        throw std::runtime_error("q35_ssm_out_fast: unsupported layout");
+    const auto* wp = (const uint8_t*) W.p;
+    const auto* yp = (const block_q8_1*) y;
+    const int y_stride = live_cols / 32;
+    const int grid = (W.n_out + 15) / 16;
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        const int n = std::min(8, T - t0);
+        const block_q8_1* yt = yp + (size_t) t0 * y_stride;
+        float* ot = out + (size_t) t0 * W.n_out;
+#define FNX_Q35_SSM(tt) k_q35_ssm_out_q4k<tt><<<grid, 256, 0, s>>>(wp, W.n_out, W.n_in, live_cols, pack32, yt, ot)
+        switch (n) {
+            case 1: FNX_Q35_SSM(1); break;
+            case 2: FNX_Q35_SSM(2); break;
+            case 3: FNX_Q35_SSM(3); break;
+            case 4: FNX_Q35_SSM(4); break;
+            case 5: FNX_Q35_SSM(5); break;
+            case 6: FNX_Q35_SSM(6); break;
+            case 7: FNX_Q35_SSM(7); break;
+            case 8: FNX_Q35_SSM(8); break;
+            default: throw std::runtime_error("q35_ssm_out_fast: T out of range");
+        }
+#undef FNX_Q35_SSM
+    }
+    ck_launch("q35_ssm_out_fast");
+}
+
+void q35_moe_gu_fast(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int njobs_max, int T,
+                     const void* y, float* out, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    if (W.type != T_Q4_K || !W.p || W.ep || W.n_in != N || T < 1 || T > 8)
+        throw std::runtime_error("q35_moe_gu_fast: unsupported shape or type");
+    const dim3 grid((W.n_out + 15) / 16, njobs_max);
+    const auto* wp = (const uint8_t*) W.p;
+    const auto* yp = (const block_q8_1*) y;
+#define FNX_Q35_MGU(tt) k_q35_moe_gu_q4k<tt><<<grid, 256, 0, s>>>(wp, w_stride, W.row_bytes, W.n_out, jobs, njobs, yp, out)
+    switch (T) {
+        case 1: FNX_Q35_MGU(1); break;
+        case 2: FNX_Q35_MGU(2); break;
+        case 3: FNX_Q35_MGU(3); break;
+        case 4: FNX_Q35_MGU(4); break;
+        case 5: FNX_Q35_MGU(5); break;
+        case 6: FNX_Q35_MGU(6); break;
+        case 7: FNX_Q35_MGU(7); break;
+        case 8: FNX_Q35_MGU(8); break;
+        default: throw std::runtime_error("q35_moe_gu_fast: T out of range");
+    }
+#undef FNX_Q35_MGU
+    ck_launch("q35_moe_gu_fast");
+}
+
+void q35_moe_down_fused(const DW& W, size_t w_stride, int ffs, int ff_at, const Job* jobs, const int* njobs,
+                        int njobs_max, int T, const float* gu, float* out, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    const bool is_q4 = W.type == T_Q4_K;
+    if ((!is_q4 && W.type != T_Q6_K) || !W.p || W.ep || ffs <= 0 || ffs % 32 || ffs / 32 > 8 || ff_at < 0 || ff_at % 32 ||
+        T < 1 || T > 8)
+        throw std::runtime_error("q35_moe_down_fused: unsupported shape or type");
+    const auto* wp = (const uint8_t*) W.p;
+    const dim3 grid(is_q4 ? (W.n_out + 63) / 64 : (W.n_out + 31) / 32, njobs_max);
+#define FNX_Q35_MD(tt)                                                                                                      \
+    if (is_q4) k_q35_moe_down_fused<tt, true><<<grid, 256, 0, s>>>(wp, w_stride, W.row_bytes, W.n_out, ffs, ff_at, jobs, njobs, gu, out); \
+    else k_q35_moe_down_fused<tt, false><<<grid, 256, 0, s>>>(wp, w_stride, W.row_bytes, W.n_out, ffs, ff_at, jobs, njobs, gu, out)
+    switch (T) {
+        case 1: FNX_Q35_MD(1); break;
+        case 2: FNX_Q35_MD(2); break;
+        case 3: FNX_Q35_MD(3); break;
+        case 4: FNX_Q35_MD(4); break;
+        case 5: FNX_Q35_MD(5); break;
+        case 6: FNX_Q35_MD(6); break;
+        case 7: FNX_Q35_MD(7); break;
+        case 8: FNX_Q35_MD(8); break;
+        default: throw std::runtime_error("q35_moe_down_fused: T out of range");
+    }
+#undef FNX_Q35_MD
+    ck_launch("q35_moe_down_fused");
+}
+#endif
 
 namespace {
 template <int T>
@@ -1526,16 +1811,18 @@ size_t hc_scratch_floats(int T) {
     const size_t lo = FNX_35B ? (size_t) T * LR : (size_t) T * LR / 4 + (size_t) T * LR / 32;
     const size_t fused = (size_t) H_NS * T * H_ROWS + (size_t) T * H_NS + lo;
 #if FNX_35B
-    if (env_flag("FNX_Q35_HC_BF16")) return std::max(fused, q35_hc_bf16_floats(T)) + 1;
-#endif
+    const size_t base = env_flag("FNX_Q35_HC_BF16") ? std::max(fused, q35_hc_bf16_floats(T)) : fused;
+    return base + 1;
+#else
     return fused + 1;
+#endif
 }
 
-// FNX_HC1=R: windows of up to R rows (at most 8) take k_hc's one-barrier form (default 3: kbench 1-2 us faster a read at
-// 1-3 rows, the same at 4-5, slower at 8). Read once; the engine reads it when made, so a bad value fails at start
+// FNX_HC1=R: windows of up to R rows (at most 8) take k_hc's one-barrier form (default 3 on 122B, 6 on 35B to cover
+// --spec 5 verify windows without a second grid barrier). Read once; the engine reads it when made.
 int hc1_rows() {
     static const int rows = [] {
-        const long long r = env_int("FNX_HC1", 3);
+        const long long r = env_int("FNX_HC1", FNX_35B ? 6 : 3);
         if (r < 0 || r > 8) throw std::runtime_error("FNX_HC1: 0 (off) .. 8 rows, got " + std::to_string(r));
         return (int) r;
     }();
@@ -1592,8 +1879,15 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
         if (q8) quantize_q8_1(mixed, q8, N, T, st);
         return;
     }
-    a.lod = a.ssp + (size_t) T * H_NS;
+    const bool q8_hc = (w_down.q != nullptr && w_up.q != nullptr);
+    if (q8_hc) {
+        a.loq = (int8_t*) (a.ssp + (size_t) T * H_NS);
+        a.lod = a.ssp + (size_t) T * H_NS + (size_t) T * LR / 4;
+    } else {
+        a.lod = a.ssp + (size_t) T * H_NS;
+    }
 #else
+    const bool q8_hc = true;
     a.loq = (int8_t*) (a.ssp + (size_t) T * H_NS);
     a.lod = a.ssp + (size_t) T * H_NS + (size_t) T * LR / 4;
 #endif
@@ -1605,22 +1899,22 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
     const bool one = T <= hc1_rows();
     const int grid = hc_grid();
     switch (T) {
-        case 1: hc_launch<1>(a, s, one, grid); break;
-        case 2: hc_launch<2>(a, s, one, grid); break;
-        case 3: hc_launch<3>(a, s, one, grid); break;
-        case 4: hc_launch<4>(a, s, one, grid); break;
-        case 5: hc_launch<5>(a, s, one, grid); break;
-        case 6: hc_launch<6>(a, s, one, grid); break;
-        case 7: hc_launch<7>(a, s, one, grid); break;
-        case 8: hc_launch<8>(a, s, one, grid); break;
-        case 9: hc_launch<9>(a, s, one, grid); break;
-        case 10: hc_launch<10>(a, s, one, grid); break;
-        case 11: hc_launch<11>(a, s, one, grid); break;
-        case 12: hc_launch<12>(a, s, one, grid); break;
-        case 13: hc_launch<13>(a, s, one, grid); break;
-        case 14: hc_launch<14>(a, s, one, grid); break;
-        case 15: hc_launch<15>(a, s, one, grid); break;
-        case 16: hc_launch<16>(a, s, one, grid); break;
+        case 1: hc_launch<1>(a, s, one, grid, q8_hc); break;
+        case 2: hc_launch<2>(a, s, one, grid, q8_hc); break;
+        case 3: hc_launch<3>(a, s, one, grid, q8_hc); break;
+        case 4: hc_launch<4>(a, s, one, grid, q8_hc); break;
+        case 5: hc_launch<5>(a, s, one, grid, q8_hc); break;
+        case 6: hc_launch<6>(a, s, one, grid, q8_hc); break;
+        case 7: hc_launch<7>(a, s, one, grid, q8_hc); break;
+        case 8: hc_launch<8>(a, s, one, grid, q8_hc); break;
+        case 9: hc_launch<9>(a, s, one, grid, q8_hc); break;
+        case 10: hc_launch<10>(a, s, one, grid, q8_hc); break;
+        case 11: hc_launch<11>(a, s, one, grid, q8_hc); break;
+        case 12: hc_launch<12>(a, s, one, grid, q8_hc); break;
+        case 13: hc_launch<13>(a, s, one, grid, q8_hc); break;
+        case 14: hc_launch<14>(a, s, one, grid, q8_hc); break;
+        case 15: hc_launch<15>(a, s, one, grid, q8_hc); break;
+        case 16: hc_launch<16>(a, s, one, grid, q8_hc); break;
         default: throw std::runtime_error("hc_read: T out of range");
     }
     ck_launch("hc_read");
@@ -1730,7 +2024,7 @@ int qsa_rows() { return QSA_ROWS; }
 
 void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, int T, void* st) {
     cudaStream_t s = (cudaStream_t) st;
-    const int grid = (QSA_ROWS + 7) / 8;
+    const int grid = FNX_35B ? (QSA_ROWS + 3) / 4 : (QSA_ROWS + 7) / 8;
 #define FNX_QP(t) k_idx_proj<t><<<grid, 256, 0, s>>>(wq, wk, x, y)
     switch (T) {
         case 1: FNX_QP(1); break;
@@ -1773,7 +2067,7 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
     }
     const int tiles = (max_pools + 255) / 256;
 #if FNX_ARCH == 70 && !FNX_27B && FNX_NCARD == 3
-    static const bool paired = env_flag("FNX_RM400_QSA_PAIRED");
+    static const bool paired = FNX_35B ? env_int("FNX_RM400_QSA_PAIRED", 1) != 0 : env_flag("FNX_RM400_QSA_PAIRED");
     if (paired && T > 1)
         k_idx_score_pair<<<dim3(tiles, (T + 1) / 2), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
     else
@@ -2474,7 +2768,7 @@ void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* co
             float *s0, *yr;
             if (cudaMalloc(&s0, ns * 4) != cudaSuccess || cudaMalloc(&yr, ny * 4) != cudaSuccess) ck_launch("gdn check: alloc");
             cudaMemcpyAsync(s0, S, ns * 4, cudaMemcpyDeviceToDevice, s);
-            k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, yr, sq, nk, nv, vmap, C);
+            k_gdn_pf_rec<<<nv * GDN_PF_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, yr, sq, nk, nv, vmap, C);
             y_ref.resize(ny), s_ref.resize(ns);
             cudaMemcpyAsync(y_ref.data(), yr, ny * 4, cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(s_ref.data(), S, ns * 4, cudaMemcpyDeviceToHost, s);
@@ -2499,7 +2793,7 @@ void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* co
         }
         k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
     } else {
-        k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, y32, sq, nk, nv, vmap, C);
+        k_gdn_pf_rec<<<nv * GDN_PF_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, y32, sq, nk, nv, vmap, C);
         k_gdn_pf_norm<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, sq, y32, nk, nv, eps);
     }
     ck_launch("gdn_prompt");
@@ -2512,7 +2806,7 @@ namespace fnx {
 #if FNX_KPART == 8
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec, int layer, int* list, const Q8S* sh_gu, int sh_rows, const void* sh_y,
-                  float* sh_out) {
+                  float* sh_out, const uint16_t* W16) {
     cudaStream_t s = (cudaStream_t) st;
     ShexpUp su;
     if (sh_gu) {
@@ -2530,16 +2824,22 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
     const ExpertCache none{};
     if (ec && (layer < 0 || layer >= NL || !list)) throw std::runtime_error("router_route: a cache plan needs its layer and list");
 #if FNX_ARCH == 70 && !FNX_27B && FNX_NCARD == 3
-    static const bool fast_winner = env_flag("FNX_RM400_ROUTER_FAST_WINNER");
+    static const bool fast_winner = FNX_35B ? env_int("FNX_RM400_ROUTER_FAST_WINNER", 1) != 0 : env_flag("FNX_RM400_ROUTER_FAST_WINNER");
 #else
     constexpr bool fast_winner = false;
 #endif
     auto launch = [&](auto tag) {
         constexpr int TT = decltype(tag)::value;
-        if (fast_winner)
-            k_router_route<TT, true><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su);
-        else
-            k_router_route<TT><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su);
+        if (W16) {
+            if (fast_winner)
+                k_router_route<TT, true, true><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, W16);
+            else
+                k_router_route<TT, false, true><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, W16);
+        } else if (fast_winner) {
+            k_router_route<TT, true, false><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, nullptr);
+        } else {
+            k_router_route<TT, false, false><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, nullptr);
+        }
     };
 #define FNX_RR(t) launch(std::integral_constant<int, t>{})
     switch (T) {

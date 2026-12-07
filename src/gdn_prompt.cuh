@@ -60,21 +60,22 @@ __global__ void k_gdn_pf_hist(const float* __restrict__ qkvz, float* __restrict_
 
 // threads per column: each walks HS / GDN_PF_PARTS rows of the column's state (more threads, a shorter chain per row
 // than k_gdn_core's four)
-constexpr int GDN_PF_PARTS = 8, GDN_PF_RP = HS / GDN_PF_PARTS, GDN_PF_THREADS = GDN_QC * GDN_PF_PARTS;
+constexpr int GDN_PF_Q = 4, GDN_PF_QC = HS / GDN_PF_Q;
+constexpr int GDN_PF_PARTS = 8, GDN_PF_RP = HS / GDN_PF_PARTS, GDN_PF_THREADS = GDN_PF_QC * GDN_PF_PARTS;
 static_assert(GDN_PF_RP % 4 == 0, "rows per part in fours");
 
 __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __restrict__ xc, const float* __restrict__ ab,
                                                               const float* __restrict__ dt, const float* __restrict__ a,
                                                               float* __restrict__ S, float* __restrict__ y32, float* __restrict__ sq,
                                                               int nk, int nv, const int* __restrict__ vmap, int C) {
-    const int lv = blockIdx.x / GDN_Q, qq = blockIdx.x % GDN_Q, kh = vmap[lv] & 255, tid = threadIdx.x;
+    const int lv = blockIdx.x / GDN_PF_Q, qq = blockIdx.x % GDN_PF_Q, kh = vmap[lv] & 255, tid = threadIdx.x;
     const int ch = (2 * nk + nv) * HS;
     __shared__ float xs[2][GDN_PF_TT][GDN_PF_RP][GDN_PF_PARTS];   // q, k: element i at [i % RP][i / RP]
-    __shared__ float vs[GDN_PF_TT][GDN_QC];
-    __shared__ float os[GDN_PF_TT][GDN_QC];
+    __shared__ float vs[GDN_PF_TT][GDN_PF_QC];
+    __shared__ float os[GDN_PF_TT][GDN_PF_QC];
     __shared__ float gates[GDN_PF_TT][2];
     __shared__ float red[GDN_PF_THREADS / 32][GDN_PF_TT];
-    const int warp = tid >> 5, lane = tid & 31, cl = tid / GDN_PF_PARTS, part = tid % GDN_PF_PARTS, col = qq * GDN_QC + cl;
+    const int warp = tid >> 5, lane = tid & 31, cl = tid / GDN_PF_PARTS, part = tid % GDN_PF_PARTS, col = qq * GDN_PF_QC + cl;
     float* st = S + (size_t) lv * HS * HS + (size_t) part * GDN_PF_RP * HS + col;
     float s[GDN_PF_RP];
 #pragma unroll
@@ -89,9 +90,9 @@ __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __re
             xs[0][tt][i % GDN_PF_RP][i / GDN_PF_RP] = row[kh * HS + i];
             xs[1][tt][i % GDN_PF_RP][i / GDN_PF_RP] = row[nk * HS + kh * HS + i];
         }
-        for (int e = tid; e < n * GDN_QC; e += GDN_PF_THREADS) {
-            const int tt = e / GDN_QC, j = e % GDN_QC;
-            vs[tt][j] = xc[(size_t) (t0 + tt) * ch + 2 * nk * HS + lv * HS + qq * GDN_QC + j];
+        for (int e = tid; e < n * GDN_PF_QC; e += GDN_PF_THREADS) {
+            const int tt = e / GDN_PF_QC, j = e % GDN_PF_QC;
+            vs[tt][j] = xc[(size_t) (t0 + tt) * ch + 2 * nk * HS + lv * HS + qq * GDN_PF_QC + j];
         }
         if (tid < n) {
             const float* abt = ab + (size_t) (t0 + tid) * 2 * nv;
@@ -145,7 +146,7 @@ __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __re
             float v = 0.f;
 #pragma unroll
             for (int w = 0; w < GDN_PF_THREADS / 32; ++w) v += red[w][tid];
-            sq[((size_t) (t0 + tid) * nv + lv) * GDN_Q + qq] = v;
+            sq[((size_t) (t0 + tid) * nv + lv) * GDN_PF_Q + qq] = v;
         }
     }
 #pragma unroll
@@ -427,7 +428,7 @@ __global__ void __launch_bounds__(HS) k_gdn_pf_norm(const float* __restrict__ qk
                                                     float eps) {
     const int t = blockIdx.x, lv = blockIdx.y, c = threadIdx.x;
     const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
-    const float* sqv = sq + ((size_t) t * nv + lv) * GDN_Q;
+    const float* sqv = sq + ((size_t) t * nv + lv) * GDN_PF_Q;
     const float ms = (sqv[0] + sqv[1] + sqv[2] + sqv[3]) / (float) HS;
     float* y = y32 + (size_t) t * nv * HS + lv * HS + c;
     const float z = qkvz[(size_t) t * row_stride + ch + lv * HS + c];

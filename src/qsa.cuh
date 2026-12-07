@@ -22,6 +22,39 @@ __device__ __forceinline__ float bf16f(uint16_t h) { return __uint_as_float((uns
 template <int T>
 __global__ void __launch_bounds__(256) k_idx_proj(const uint16_t* __restrict__ wq, const uint16_t* __restrict__ wk,
                                                  const float* __restrict__ x, float* __restrict__ y) {
+#if FNX_35B
+    // 160 blocks (4 rows/block, 2 warps = 64 lanes/row) with coalesced uint4 loads (8 bf16 = 16 B/load).
+    const int r_in_blk = threadIdx.x >> 6, lane64 = threadIdx.x & 63, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + r_in_blk;
+    if (r >= QSA_ROWS) return;
+    const uint16_t* w = r < QSA_HEADS * QSA_DIM ? wq + (size_t) r * N : wk + (size_t) (r - QSA_HEADS * QSA_DIM) * N;
+    float acc[T] = {};
+    // N == 2048 -> 256 uint4s -> 64 lanes * 4 uint4s each
+    const uint4* w4 = reinterpret_cast<const uint4*>(w);
+#pragma unroll
+    for (int k = 0; k < N / (64 * 8); ++k) {
+        const int idx = k * 64 + lane64;
+        const uint4 wv = __ldg(w4 + idx);
+        const uint16_t* h = reinterpret_cast<const uint16_t*>(&wv);
+        const float f0 = bf16f(h[0]), f1 = bf16f(h[1]), f2 = bf16f(h[2]), f3 = bf16f(h[3]);
+        const float f4 = bf16f(h[4]), f5 = bf16f(h[5]), f6 = bf16f(h[6]), f7 = bf16f(h[7]);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + (size_t) t * N + idx * 8));
+            const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + (size_t) t * N + idx * 8 + 4));
+            acc[t] = fmaf(f0, x0.x, fmaf(f1, x0.y, fmaf(f2, x0.z, fmaf(f3, x0.w,
+                     fmaf(f4, x1.x, fmaf(f5, x1.y, fmaf(f6, x1.z, fmaf(f7, x1.w, acc[t]))))))));
+        }
+    }
+    __shared__ float sh[4][2][T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float v = wsum(acc[t]);
+        if (lane == 0) sh[r_in_blk][warp & 1][t] = v;
+    }
+    __syncthreads();
+    if (lane64 < T) y[(size_t) lane64 * QSA_ROWS + r] = sh[r_in_blk][0][lane64] + sh[r_in_blk][1][lane64];
+#else
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, r = blockIdx.x * 8 + warp;
     if (r >= QSA_ROWS) return;
     const uint16_t* w = r < QSA_HEADS * QSA_DIM ? wq + (size_t) r * N : wk + (size_t) (r - QSA_HEADS * QSA_DIM) * N;
@@ -41,6 +74,7 @@ __global__ void __launch_bounds__(256) k_idx_proj(const uint16_t* __restrict__ w
         const float v = wsum(acc[t]);
         if (lane == 0) y[(size_t) t * QSA_ROWS + r] = v;
     }
+#endif
 }
 
 // x (QSA_DIM values, one per thread): RMS norm with w, then NEOX rotary on the first QSA_ROT dims at pos
@@ -298,20 +332,29 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
     }
     const unsigned* key = reinterpret_cast<const unsigned*>(scores + (size_t) t * max_pools);
     __shared__ unsigned hist[256];
-    __shared__ unsigned prefix_s, want_s;
+    __shared__ unsigned prefix_s, want_s, bin_cnt_s;
+    const bool cached = nv <= QSA_SEL_THREADS;
+    const unsigned my_key = (cached && tid < nv) ? key[tid] : 0u;
     unsigned prefix = 0, mask = 0, want = QSA_TOP;   // find the want-th largest among keys matching prefix on mask
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int b = tid; b < 256; b += QSA_SEL_THREADS) hist[b] = 0;
+        if (tid < 256) hist[tid] = 0;
         __syncthreads();
         // a warp's keys of one bin counted with one atomic (scores share their high bits: per key, the first pass's
         // atomics all hit two or three bins and queue)
-        for (int j0 = 0; j0 < nv; j0 += QSA_SEL_THREADS) {
-            const int j = j0 + tid;
-            const unsigned k = j < nv ? key[j] : 0u;
-            const bool in = j < nv && (k & mask) == prefix;
-            const unsigned bin = in ? (k >> shift) & 255u : 256u;
+        if (cached) {
+            const bool in = tid < nv && (my_key & mask) == prefix;
+            const unsigned bin = in ? (my_key >> shift) & 255u : 256u;
             const unsigned peers = __match_any_sync(0xffffffffu, bin);
             if (in && (tid & 31) == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+        } else {
+            for (int j0 = 0; j0 < nv; j0 += QSA_SEL_THREADS) {
+                const int j = j0 + tid;
+                const unsigned k = j < nv ? key[j] : 0u;
+                const bool in = j < nv && (k & mask) == prefix;
+                const unsigned bin = in ? (k >> shift) & 255u : 256u;
+                const unsigned peers = __match_any_sync(0xffffffffu, bin);
+                if (in && (tid & 31) == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+            }
         }
         __syncthreads();
         if (tid < 32) {   // the highest bin b > 0 where the count from 255 down reaches want, else 0; acc: the count above b
@@ -341,48 +384,79 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
                 }
                 prefix_s = prefix | ((unsigned) b << shift);
                 want_s = want - acc;
+                bin_cnt_s = hist[b];
             }
         }
         __syncthreads();
         prefix = prefix_s;
         want = want_s;
         mask |= 255u << shift;
+        if (bin_cnt_s == 1u && shift > 0) {
+            if (cached) {
+                if (tid < nv && (my_key & mask) == prefix) prefix_s = my_key;
+            } else {
+                for (int j0 = 0; j0 < nv; j0 += QSA_SEL_THREADS) {
+                    const int j = j0 + tid;
+                    if (j < nv) {
+                        const unsigned k = key[j];
+                        if ((k & mask) == prefix) prefix_s = k;
+                    }
+                }
+            }
+            __syncthreads();
+            prefix = prefix_s;
+            want = 1u;
+            break;
+        }
         __syncthreads();
     }
     // prefix: the threshold key; `want` ties at it are kept (the first by index). Contiguous chunks per thread
     const unsigned thr = prefix;
-    const int chunk = (nv + QSA_SEL_THREADS - 1) / QSA_SEL_THREADS, j0 = min(nv, tid * chunk), j1 = min(nv, j0 + chunk);
-    int n_eq = 0;
-    for (int j = j0; j < j1; ++j) {
-        const unsigned k = key[j];
-        n_eq += k == thr;
-    }
     static_assert(QSA_SEL_THREADS == 32 * 32, "one warp scans all warp totals");
     __shared__ int equal_totals[QSA_SEL_THREADS / 32], owned_totals[QSA_SEL_THREADS / 32];
-    // which blocks of the chunk are taken (ties: the first `want` by index), then how many of them this card owns
-    const int eq_start = qsa_exclusive_count(n_eq, equal_totals);
-    int own = 0;
-    {
-        int eq_before = eq_start;
-        for (int j = j0; j < j1; ++j) {
-            const unsigned k = key[j];
-            bool take = k > thr;
-            if (k == thr) take = eq_before++ < (int) want;
-            own += take && kv_card(j) == card;
-        }
-    }
-    int out = qsa_exclusive_count(own, owned_totals);
     int* row = cells + (size_t) t * QSA_MAXSEL;
-    {
-        int eq_before = eq_start;
+    int out = 0;
+    if (cached) {
+        const bool live = tid < nv;
+        const int eq_start = qsa_exclusive_count(live && my_key == thr, equal_totals);
+        const bool take = live && (my_key > thr || (my_key == thr && eq_start < (int) want));
+        const bool mine = take && kv_card(tid) == card;
+        out = qsa_exclusive_count(mine ? 1 : 0, owned_totals);
+        if (mine) {
+#pragma unroll
+            for (int m = 0; m < QSA_POOL; ++m) row[out * QSA_POOL + m] = kv_local_block(tid) * QSA_POOL + m;
+            ++out;
+        }
+    } else {
+        const int chunk = (nv + QSA_SEL_THREADS - 1) / QSA_SEL_THREADS, j0 = min(nv, tid * chunk), j1 = min(nv, j0 + chunk);
+        int n_eq = 0;
         for (int j = j0; j < j1; ++j) {
             const unsigned k = key[j];
-            bool take = k > thr;
-            if (k == thr) take = eq_before++ < (int) want;
-            if (take && kv_card(j) == card) {
+            n_eq += k == thr;
+        }
+        const int eq_start = qsa_exclusive_count(n_eq, equal_totals);
+        int own = 0;
+        {
+            int eq_before = eq_start;
+            for (int j = j0; j < j1; ++j) {
+                const unsigned k = key[j];
+                bool take = k > thr;
+                if (k == thr) take = eq_before++ < (int) want;
+                own += take && kv_card(j) == card;
+            }
+        }
+        out = qsa_exclusive_count(own, owned_totals);
+        {
+            int eq_before = eq_start;
+            for (int j = j0; j < j1; ++j) {
+                const unsigned k = key[j];
+                bool take = k > thr;
+                if (k == thr) take = eq_before++ < (int) want;
+                if (take && kv_card(j) == card) {
 #pragma unroll
-                for (int m = 0; m < QSA_POOL; ++m) row[out * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
-                ++out;
+                    for (int m = 0; m < QSA_POOL; ++m) row[out * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+                    ++out;
+                }
             }
         }
     }

@@ -87,6 +87,19 @@ __global__ void k_bf16_f32(const uint16_t* __restrict__ x, size_t n, float* __re
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
         y[e] = __uint_as_float((unsigned) x[e] << 16);
 }
+__global__ void k_bf16_f16(const uint16_t* __restrict__ x, size_t n, __half* __restrict__ y) {
+    const size_t n8 = n >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(x);
+    uint4* y4 = reinterpret_cast<uint4*>(y);
+    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n8; e += (size_t) gridDim.x * blockDim.x) {
+        const uint4 v = __ldg(x4 + e);
+        const uint16_t* h = reinterpret_cast<const uint16_t*>(&v);
+        __align__(16) __half o[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) o[k] = __float2half_rn(__uint_as_float((unsigned) h[k] << 16));
+        y4[e] = *reinterpret_cast<const uint4*>(o);
+    }
+}
 
 // ---------------------------------------------------------------- hyper-connection read, batched
 // row t: R' = R + bo * 2 sigmoid(inj / HC) per stream (written back), rs[t][c] = 1 / sqrt(mean R'^2 + eps), and
@@ -105,6 +118,59 @@ __global__ void __launch_bounds__(HCB_THREADS) k_hcb_prep(float* __restrict__ R,
     __shared__ float sh[32];
     __shared__ float shi[HC][HCB_THREADS / 32];
     float acc[HC] = {};
+#if FNX_35B
+    // Vectorized float4 loads/stores for N=2048 (256 threads x 2 float4s = 8 elems/thread).
+    constexpr int VPER = HCB_PER / 4;
+    static_assert(HCB_PER % 4 == 0, "float4 HCB_PER");
+    for (int c = 0; c < HC; ++c) {
+        float4 v[VPER];
+        float ss = 0.f;
+        const float g = bo ? 2.0f * pf_sigm(inj[t * HC + c] / (float) HC) : 0.f;
+        float4* R4 = reinterpret_cast<float4*>(R + (size_t) t * D + c * N);
+        const float4* bo4 = bo ? reinterpret_cast<const float4*>(bo + (size_t) t * N) : nullptr;
+#pragma unroll
+        for (int k = 0; k < VPER; ++k) {
+            const int idx = i0 + k * HCB_THREADS;
+            float4 r = R4[idx];
+            if (bo4) {
+                const float4 bv = bo4[idx];
+                r.x = fmaf(bv.x, g, r.x); r.y = fmaf(bv.y, g, r.y);
+                r.z = fmaf(bv.z, g, r.z); r.w = fmaf(bv.w, g, r.w);
+                R4[idx] = r;
+            }
+            v[k] = r;
+            ss += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+        }
+        const float r_s = rsqrtf(pf_block_sum(ss, sh) / (float) N + eps);
+        if (i0 == 0) rs[t * HC + c] = r_s;
+        const float4* wn4 = reinterpret_cast<const float4*>(wn + c * N);
+        float4* xf4 = xf ? reinterpret_cast<float4*>(xf + (size_t) t * D + c * N) : nullptr;
+        uint2* xh2 = xh ? reinterpret_cast<uint2*>(xh + (size_t) t * D + c * N) : nullptr;
+#pragma unroll
+        for (int k = 0; k < VPER; ++k) {
+            const int idx = i0 + k * HCB_THREADS;
+            const float4 wv = __ldg(wn4 + idx);
+            const float4 xn = make_float4(v[k].x * wv.x * r_s, v[k].y * wv.y * r_s,
+                                          v[k].z * wv.z * r_s, v[k].w * wv.w * r_s);
+            if (xf4) xf4[idx] = xn;
+            if (xh2) {
+                __half2 h0 = __floats2half2_rn(xn.x, xn.y), h1 = __floats2half2_rn(xn.z, xn.w);
+                xh2[idx] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+            }
+            if (w_inj) {
+#pragma unroll
+                for (int r = 0; r < HC; ++r) {
+                    const uint2 w2 = __ldg(reinterpret_cast<const uint2*>(w_inj + (size_t) r * D + c * N) + idx);
+                    const uint16_t* h = reinterpret_cast<const uint16_t*>(&w2);
+                    acc[r] = fmaf(__uint_as_float((unsigned) h[0] << 16), xn.x,
+                             fmaf(__uint_as_float((unsigned) h[1] << 16), xn.y,
+                             fmaf(__uint_as_float((unsigned) h[2] << 16), xn.z,
+                             fmaf(__uint_as_float((unsigned) h[3] << 16), xn.w, acc[r]))));
+                }
+            }
+        }
+    }
+#else
     for (int c = 0; c < HC; ++c) {
         float v[HCB_PER];
         float ss = 0.f;
@@ -126,16 +192,13 @@ __global__ void __launch_bounds__(HCB_THREADS) k_hcb_prep(float* __restrict__ R,
         for (int k = 0; k < HCB_PER; ++k) {
             const int i = i0 + k * HCB_THREADS;
             const float xn = v[k] * wn[c * N + i] * r_s;
-#if FNX_35B
-            xf[(size_t) t * D + c * N + i] = xn;
-#else
             xh[(size_t) t * D + c * N + i] = __float2half(xn);
-#endif
             if (w_inj)
 #pragma unroll
                 for (int r = 0; r < HC; ++r) acc[r] = fmaf(__uint_as_float((unsigned) w_inj[(size_t) r * D + c * N + i] << 16), xn, acc[r]);
         }
     }
+#endif
     if (!w_inj) return;
     const int lane = i0 & 31, warp = i0 >> 5;
 #pragma unroll
@@ -182,6 +245,30 @@ __global__ void __launch_bounds__(HCM_THREADS) k_hcb_mixinj(const float* __restr
     float r_s[HC];
 #pragma unroll
     for (int c = 0; c < HC; ++c) r_s[c] = rs[t * HC + c];
+#if FNX_35B
+    // Vectorized float4 path: 512 threads x 4 floats = 2048 == N (single pass!).
+    static_assert(N == HCM_THREADS * 4, "vectorized k_hcb_mixinj assumes N == 2048");
+    {
+        float4 acc4 = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const float4 rv = __ldg(reinterpret_cast<const float4*>(Rt + c * N) + tid);
+            const float4 wv = __ldg(reinterpret_cast<const float4*>(wn + c * N) + tid);
+            const float4 uv = __ldg(reinterpret_cast<const float4*>(up + (size_t) t * D + c * N) + tid);
+            const float sc = r_s[c];
+            acc4.x = fmaf(pf_sigm(uv.x), rv.x * wv.x * sc, acc4.x);
+            acc4.y = fmaf(pf_sigm(uv.y), rv.y * wv.y * sc, acc4.y);
+            acc4.z = fmaf(pf_sigm(uv.z), rv.z * wv.z * sc, acc4.z);
+            acc4.w = fmaf(pf_sigm(uv.w), rv.w * wv.w * sc, acc4.w);
+        }
+        const float inv = 1.0f / (float) HC;
+        acc4.x *= inv; acc4.y *= inv; acc4.z *= inv; acc4.w *= inv;
+        reinterpret_cast<float4*>(mixed + (size_t) t * N)[tid] = acc4;
+        const __half2 h0 = __floats2half2_rn(acc4.x, acc4.y), h1 = __floats2half2_rn(acc4.z, acc4.w);
+        reinterpret_cast<uint2*>(mixh + (size_t) t * N)[tid] =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    }
+#else
     for (int i = tid; i < N; i += HCM_THREADS) {
         float g[HC];
 #pragma unroll
@@ -190,6 +277,7 @@ __global__ void __launch_bounds__(HCM_THREADS) k_hcb_mixinj(const float* __restr
         mixed[(size_t) t * N + i] = m;
         mixh[(size_t) t * N + i] = __float2half(m);
     }
+#endif
     if (!w_inj) return;
     __shared__ float part[HC][HCM_WPR];
     const int r = warp / HCM_WPR, q = warp % HCM_WPR;
@@ -315,7 +403,7 @@ __global__ void k_pf_swiglu(const float* __restrict__ gu, int ffs, int C, __half
 // a receive slot per reduce hop, flags [2 sets][PF_RING_STEPS] set by the previous card's stream; n*: the next card's;
 // plan: this card's steps (pf_ring_plan.hpp)
 struct Engine::PfRing {
-    using Value = std::conditional_t<FNX_35B, float, __half>;
+    using Value = __half;
     Value *send, *in[NCARD - 1][2], *ag[2];
     Value *nin[NCARD - 1][2], *nag[2];
     unsigned *flags, *nflags;
@@ -461,19 +549,84 @@ void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, i
 }
 
 #if FNX_35B
-struct PrefillHalf {
-    __host__ __device__ float operator()(uint16_t x) const { return __half2float(__half{__half_raw{x}}); }
-};
-
+// Vectorized block-per-warp dequantization for dense Q4_K / Q6_K -> FP16.
+// One warp (32 threads) decodes one 256-weight block (8 contiguous weights per
+// thread) and emits one coalesced 16-byte uint4 store to FP16 staging.
 template <GgmlType TYPE>
-__global__ void k_q35_dense_f16(const uint8_t* raw, int cols, int rows, __half* out) {
-    constexpr int bytes = TYPE == T_Q4_K ? 144 : 210;
-    const size_t n = (size_t) cols * rows;
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
-        const uint8_t* block = raw + (i / 256) * bytes;
-        const float v = TYPE == T_Q4_K ? q35::q4_k_value(block, i % 256, PrefillHalf{})
-                                      : q35::q6_k_value(block, i % 256, PrefillHalf{});
-        out[i] = __float2half_rn(v);
+__global__ void k_q35_dense_f16(const uint8_t* __restrict__ raw, int cols, int rows, __half* __restrict__ out) {
+    const size_t nblocks = ((size_t) cols * rows) >> 8;
+    const int lane = threadIdx.x & 31;
+    const size_t warp_id = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const size_t nwarps = ((size_t) gridDim.x * blockDim.x) >> 5;
+    if constexpr (TYPE == T_Q4_K) {
+        const int sb = lane >> 2;         // 0..7 (32-weight sub-block)
+        const int pair = sb >> 1;         // 0..3 (64-weight nibble pair)
+        const int hi = sb & 1;            // 0 = low nibble, 1 = high nibble
+        const int off8 = (lane & 3) * 8;  // 0, 8, 16, 24 inside sub-block
+        for (size_t b = warp_id; b < nblocks; b += nwarps) {
+            const uint8_t* blk = raw + b * 144;
+            const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
+            const float d = __half2float(__ushort_as_half((uint16_t) (hdr.x & 0xffffu)));
+            const float dmin = __half2float(__ushort_as_half((uint16_t) (hdr.x >> 16)));
+            auto sbyte = [&](int k) -> unsigned {
+                const uint32_t wd = k < 4 ? hdr.y : (k < 8 ? hdr.z : hdr.w);
+                return (wd >> (8 * (k & 3))) & 0xFFu;
+            };
+            float sc, m;
+            if (sb < 4) {
+                sc = (float) (sbyte(sb) & 63u);
+                m = (float) (sbyte(sb + 4) & 63u);
+            } else {
+                sc = (float) ((sbyte(sb + 4) & 15u) | ((sbyte(sb - 4) >> 6) << 4));
+                m = (float) ((sbyte(sb + 4) >> 4) | ((sbyte(sb) >> 6) << 4));
+            }
+            const float ds = d * sc, nm = -(dmin * m);
+            const uint2 qv = __ldg(reinterpret_cast<const uint2*>(blk + 16 + pair * 32 + off8));
+            const uint32_t w0 = (qv.x >> (hi * 4)) & 0x0F0F0F0Fu;
+            const uint32_t w1 = (qv.y >> (hi * 4)) & 0x0F0F0F0Fu;
+            __align__(16) __half h[8];
+            h[0] = __float2half_rn(fmaf(ds, (float) (w0 & 15u), nm));
+            h[1] = __float2half_rn(fmaf(ds, (float) ((w0 >> 8) & 15u), nm));
+            h[2] = __float2half_rn(fmaf(ds, (float) ((w0 >> 16) & 15u), nm));
+            h[3] = __float2half_rn(fmaf(ds, (float) ((w0 >> 24) & 15u), nm));
+            h[4] = __float2half_rn(fmaf(ds, (float) (w1 & 15u), nm));
+            h[5] = __float2half_rn(fmaf(ds, (float) ((w1 >> 8) & 15u), nm));
+            h[6] = __float2half_rn(fmaf(ds, (float) ((w1 >> 16) & 15u), nm));
+            h[7] = __float2half_rn(fmaf(ds, (float) ((w1 >> 24) & 15u), nm));
+            reinterpret_cast<uint4*>(out)[b * 32 + lane] = *reinterpret_cast<const uint4*>(h);
+        }
+    } else {
+        // Q6_K: 32 lanes -> 8 contiguous weights per lane (2 lanes per 16-weight scale!)
+        const int sb = lane >> 2;         // 0..7 (32-weight quarter)
+        const int group = sb >> 2;        // 0 or 1
+        const int quarter = sb & 3;       // 0..3
+        const int sc_idx = lane >> 1;     // 0..15 (16-weight scale)
+        const int off8 = (lane & 3) * 8;  // 0, 8, 16, 24 inside 32-weight quarter
+        const int ql_sh = (quarter >> 1) * 4;
+        const int qh_sh = quarter * 2;
+        for (size_t b = warp_id; b < nblocks; b += nwarps) {
+            const uint8_t* blk = raw + b * 210;
+            const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk + 208))));
+            const float ds = d * (float) (int8_t) __ldg(blk + 192 + sc_idx);
+            const uint16_t* pql = reinterpret_cast<const uint16_t*>(blk + group * 64 + (quarter & 1) * 32 + off8);
+            const uint16_t* pqh = reinterpret_cast<const uint16_t*>(blk + 128 + group * 32 + off8);
+            const uint32_t ql0 = (uint32_t) __ldg(pql) | ((uint32_t) __ldg(pql + 1) << 16);
+            const uint32_t ql1 = (uint32_t) __ldg(pql + 2) | ((uint32_t) __ldg(pql + 3) << 16);
+            const uint32_t qh0 = (uint32_t) __ldg(pqh) | ((uint32_t) __ldg(pqh + 1) << 16);
+            const uint32_t qh1 = (uint32_t) __ldg(pqh + 2) | ((uint32_t) __ldg(pqh + 3) << 16);
+            const uint32_t a0 = ((ql0 >> ql_sh) & 0x0F0F0F0Fu) | (((qh0 >> qh_sh) & 0x03030303u) << 4);
+            const uint32_t a1 = ((ql1 >> ql_sh) & 0x0F0F0F0Fu) | (((qh1 >> qh_sh) & 0x03030303u) << 4);
+            __align__(16) __half h[8];
+            h[0] = __float2half_rn(ds * (float) ((int) (a0 & 63u) - 32));
+            h[1] = __float2half_rn(ds * (float) ((int) ((a0 >> 8) & 63u) - 32));
+            h[2] = __float2half_rn(ds * (float) ((int) ((a0 >> 16) & 63u) - 32));
+            h[3] = __float2half_rn(ds * (float) ((int) ((a0 >> 24) & 63u) - 32));
+            h[4] = __float2half_rn(ds * (float) ((int) (a1 & 63u) - 32));
+            h[5] = __float2half_rn(ds * (float) ((int) ((a1 >> 8) & 63u) - 32));
+            h[6] = __float2half_rn(ds * (float) ((int) ((a1 >> 16) & 63u) - 32));
+            h[7] = __float2half_rn(ds * (float) ((int) ((a1 >> 24) & 63u) - 32));
+            reinterpret_cast<uint4*>(out)[b * 32 + lane] = *reinterpret_cast<const uint4*>(h);
+        }
     }
 }
 
@@ -496,9 +649,10 @@ void pf_q35_xh(Engine::Pf& p, const DW& w, int C, float* out, int ldo, cudaStrea
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int nr = std::min(slice, rows - r0);
         const auto* src = (const uint8_t*) w.p + (size_t) r0 * w.row_bytes;
-        const auto grid = grid_for((size_t) nr * cols);
-        if (w.type == T_Q4_K) k_q35_dense_f16<T_Q4_K><<<grid, 256, 0, s>>>(src, cols, nr, p.wh);
-        else k_q35_dense_f16<T_Q6_K><<<grid, 256, 0, s>>>(src, cols, nr, p.wh);
+        const size_t nblocks = ((size_t) nr * cols) >> 8;
+        const unsigned blocks = (unsigned) std::min<size_t>(4096, (nblocks + 7) / 8);  // 8 warps (256 threads) per CTA
+        if (w.type == T_Q4_K) k_q35_dense_f16<T_Q4_K><<<blocks, 256, 0, s>>>(src, cols, nr, p.wh);
+        else k_q35_dense_f16<T_Q6_K><<<blocks, 256, 0, s>>>(src, cols, nr, p.wh);
         ckc(cudaGetLastError(), "35b quantized prefill");
         pf_gemm(p, p.wh, nr, cols, p.xh, C, out + r0, ldo, s);
     }
@@ -527,27 +681,44 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
         ckc(cudaGetLastError(), "35b BF16 HC mixed to F16");
         return;
     }
-    static_assert((size_t) (LR + HC) * D * 2 <= PF_WH, "F32 HC staging in the FP16 buffer");
-    float* wf = reinterpret_cast<float*>(p.wh);
-    const bool fused = p.q35_hc_blas && w_inj && C > 8;
-    k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, nullptr, eps,
-                                         fused ? nullptr : w_inj, inject, p.xf);
-    const int rows = fused ? LR + HC : LR;
-    k_bf16_f32<<<grid_for((size_t) rows * D), 256, 0, s>>>(w_down.bf16, (size_t) rows * D, wf);
-    const float one = 1.0f, zero = 0.0f;
-    if (fused) {
+    if (p.q35_hc_blas && w_inj && C > 8) {
+        float* wf = reinterpret_cast<float*>(p.wh);
+        k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, nullptr, eps, nullptr, inject, p.xf);
+        const int rows = LR + HC;
+        k_bf16_f32<<<grid_for((size_t) rows * D), 256, 0, s>>>(w_down.bf16, (size_t) rows * D, wf);
+        const float one = 1.0f, zero = 0.0f;
         ckb(cublasSgemm(p.q35_hc_blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, D, &one, wf, D,
                        p.xf, D, &zero, p.up32, rows), "HC down/inject");
         k_hcb_lo_inject<<<grid_for((size_t) C * rows), 256, 0, s>>>(p.up32, p.lo32, inject, C);
-    } else {
-        pf_sgemm(p, wf, LR, D, p.xf, C, p.lo32, LR);
-        k_hcb_lo_f32<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR);
-    }
-    k_bf16_f32<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.bf16, (size_t) D * LR, wf);
-    if (fused)
+        k_bf16_f32<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.bf16, (size_t) D * LR, wf);
         ckb(cublasSgemm(p.q35_hc_blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, wf, LR,
                        p.lo32, LR, &zero, p.up32, D), "HC up");
-    else pf_sgemm(p, wf, D, LR, p.lo32, C, p.up32, D);
+    } else {
+        // Unconstrained fast path: Q8_0 (or BF16 fallback) -> FP16 + Volta FP16 Tensor Core GEMMs (112 TFLOPS!)
+        k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject, nullptr);
+        if (w_down.q && w_up.q) {
+            k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
+        } else {
+            k_bf16_f16<<<grid_for(((size_t) LR * D) >> 3), 256, 0, s>>>(w_down.bf16, (size_t) LR * D, p.wh);
+        }
+        pf_gemm(p, p.wh, LR, D, p.xh, C, p.lo32, LR, s);
+        k_hcb_lo<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR, p.lo16);
+        if (w_down.q && w_up.q) {
+            k_q8s_f16<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.q, w_up.d, (size_t) D * LR, p.wh);
+        } else {
+            k_bf16_f16<<<grid_for(((size_t) D * LR) >> 3), 256, 0, s>>>(w_up.bf16, (size_t) D * LR, p.wh);
+        }
+        if (p.f16acc) {
+            const __half one = __float2half(1.0f), zero = __float2half(0.0f);
+            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.xh,
+                             CUDA_R_16F, D, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm f16 (hc up)");
+            k_f16_f32<<<grid_for((size_t) D * C), 256, 0, s>>>(p.xh, C, D, p.up32, D);
+        } else {
+            const float one = 1.0f, zero = 0.0f;
+            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.up32,
+                             CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm (hc up)");
+        }
+    }
 #else
     k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
     k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
@@ -1023,22 +1194,44 @@ void Engine::prefill_draft(int C, int set) {
         if (C > 1) ckc(cudaMemcpyAsync(p.ple_emb, pf_emb_[set] + N, (size_t) (C - 1) * N * 4, cudaMemcpyHostToDevice, s), "draft emb");
         ckc(cudaMemcpyAsync(p.ple_emb + (size_t) (C - 1) * N, pf_after_[set], (size_t) N * 4, cudaMemcpyHostToDevice, s), "draft after");
         rms_norm_rows(p.ple_emb, mc.norm_emb, p.mixed, C, N, eps, s);   // mixed: free until the hc read below
+#if FNX_35B
+        // Native 35B MTP: fuse post-FFN residual into p.R first, then per-stream [enorm(e); hnorm(h)] -> eh_proj
+        const int eh_chunk = std::max(1, pf_c_ / 2);
+        for (int r0 = 0; r0 < C; r0 += eh_chunk) {
+            const int nr = std::min(eh_chunk, C - r0);
+            q35_mtp_eh(p.mixed + (size_t) r0 * N, p.R + (size_t) r0 * D, mc.norm_hid, p.xf, nr, eps, s);
+            pf_q35(p, mc.eh_proj, p.xf, HC * nr, p.R + (size_t) r0 * D, s);
+        }
+#else
         pf_dense(p, mc.fc_emb.s, N, N, p.mixed, C, p.bo_f, N, s);
         // the source: one RMS over the four streams, then fc_hidden per stream (HC * C rows of N)
         rms_norm_rows(p.R, mc.norm_hid, p.xf, C, D, eps, s);
         pf_dense(p, mc.fc_hid.s, N, N, p.xf, HC * C, p.up32, N, s);
         add_streams(p.up32, p.bo_f, p.R, C, s);
+#endif
         pf_hc_read(p, p.R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], nullptr, eps, p.mixed, nullptr, C, s);
         if (L.idx_wq) {
+#if FNX_35B
+            k_bf16_f16<<<grid_for(((size_t) 512 * N) >> 3), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.wh);
+            k_bf16_f16<<<grid_for(((size_t) 128 * N) >> 3), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.wh + (size_t) 512 * N);
+            k_f32_f16<<<grid_for((size_t) C * N), 256, 0, s>>>(p.mixed, (size_t) C * N, p.xh);
+            pf_gemm(p, p.wh, qsa_rows(), N, p.xh, C, p.yidx, qsa_rows(), s);
+#else
             k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
             k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
             pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
+#endif
         } else {
             pf_dense(p, L.idx_qk.s, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows(), s);
         }
         qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.mtp_qsa_ring, b.mtp_qsa_pooled, b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
+#if FNX_35B
+        pf_q35(p, L.wk, p.mixed, C, p.k, s);
+        pf_q35_xh(p, L.wv, C, p.v, NKVH * HD, s);
+#else
         pf_dense(p, L.wk.s, NKVH * HD, N, p.mixed, C, p.k, NKVH * HD, s);
         pf_dense(p, L.wv.s, NKVH * HD, N, p.mixed, C, p.v, NKVH * HD, s);
+#endif
         attn_prep(nullptr, p.k, L.q_norm, L.k_norm, 0, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
         kv_append(p.k, p.v, b.mtp_kc, b.mtp_vc, b.pg, b.att_ring.card, C, p.ctl, s);
         ckc(cudaGetLastError(), "draft layer (prompt)");
@@ -1550,10 +1743,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, [[ma
 #endif
                     attn_prep(p.qg, p.k, L.q_norm, L.k_norm, NQH, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
                     kv_append(p.k, p.v, b.kc[l], b.vc[l], b.pg, b.att_ring.card, C, p.ctl, s);
-                    // the indexer: bf16 projections as f32 (llama.cpp's choice past 8 rows on a V100)
-                    k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
-                    k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
-                    pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
+                    // the indexer: bf16 -> f16 on Volta FP16 Tensor Cores (mixed already in p.xh? reload cleanly)
+                    k_f32_f16<<<grid_for((size_t) C * N), 256, 0, s>>>(p.mixed, (size_t) C * N, p.xh);
+                    k_bf16_f16<<<grid_for(((size_t) 512 * N) >> 3), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.wh);
+                    k_bf16_f16<<<grid_for(((size_t) 128 * N) >> 3), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.wh + (size_t) 512 * N);
+                    pf_gemm(p, p.wh, qsa_rows(), N, p.xh, C, p.yidx, qsa_rows(), s);
                     qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.qsa_ring[l], b.qsa_pooled[l], b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
                     // groups of rows (each with the position and tag of its first MAXT group) for QSA's block selection:
                     // qsa_pf_rows (FNX_PF_QSA_ROWS), or attn_rows() when the decode attention takes the groups too
@@ -1689,7 +1883,20 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, [[ma
                 }
 #endif
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
+#if FNX_35B
+                if (!p.q35_hc_blas) {
+                    if (L.router_f16) {
+                        pf_gemm(p, reinterpret_cast<const __half*>(L.router_f16), NEXP + 1, N, p.xh, C, p.logits, NEXP + 1, s);
+                    } else {
+                        k_f32_f16<<<grid_for((size_t) (NEXP + 1) * N), 256, 0, s>>>(L.router, (size_t) (NEXP + 1) * N, p.wh);
+                        pf_gemm(p, p.wh, NEXP + 1, N, p.xh, C, p.logits, NEXP + 1, s);
+                    }
+                } else {
+                    pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
+                }
+#else
                 pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
+#endif
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
 #if FNX_35B
                 if (dump && c == 0) trace("router", l, pos0[j], p.logits, NEXP + 1);
@@ -1726,10 +1933,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, [[ma
                     moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
 #if FNX_35B
                     q35_ff_half(p.gu, p.h16, ffs, w.ff_pack_cols, w.ff_pack_at, P, s);
+                    const int dn_k0 = (w.ff_pack_at / 64) * 64;
+                    const int dn_k1 = ((w.ff_pack_at + ffs + 63) / 64) * 64;
+                    moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s, dn_k0, dn_k1);
 #else
                     swiglu_h16(p.gu, ffs, P, p.h16, s);
-#endif
                     moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
+#endif
                 }
                 if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
                 // the shared expert: rows P + t of part
@@ -1782,12 +1992,18 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, [[ma
         });
     }
 #endif
-    // Start 35B with the same native draft math in prompt catch-up and decode.
-    // This is a correctness control, not yet the batched MTP prefill path.
-    static const bool draft8 = FNX_35B || env_flag("FNX_PF_DRAFT8");
+    // Batched MTP prompt catch-up for both Flash-Next and unconstrained 35B;
+    // keep draft8 only when CPU-order exact arithmetic or FNX_PF_DRAFT8=1 is active.
+    const bool draft8 = (FNX_35B && cb_[0]->q35_angles) || env_flag("FNX_PF_DRAFT8");
     if (draft && !draft8)
         for (int j = 0; j < nk; ++j) {
             use(j);
+#if FNX_35B
+            each([&](int, CardBuf& b, const CardW&, Pf& p) {
+                if (p.overlap) ckc(cudaStreamWaitEvent(b.st, p.ev_rf[j], 0), "draft final FFN sum");
+                hc_write(p.R, p.bo_f, p.inj_f, C, b.st);
+            });
+#endif
             embed_token(chunks[(size_t) j].after, pos0[(size_t) j] + C, pf_after_[set]);
             prefill_draft(C, set);
         }

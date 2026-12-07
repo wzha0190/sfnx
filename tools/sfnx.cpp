@@ -104,11 +104,13 @@ Args parse_args(int argc, char** argv) {
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
 #if FNX_35B
     if (a.gguf.empty()) throw std::runtime_error("35b: --native is required");
-    if (!a.mtp_dir.empty() || !a.draft_vocab.empty() || a.K != 0 || a.lookup != 0)
-        throw std::runtime_error("35b: serving requires MTP and prompt lookup off");
+    if (!a.draft_vocab.empty())
+        throw std::runtime_error("35b: native MTP uses the full vocabulary; no --draft-vocab");
+    if (a.K > 0 && a.mtp_dir.empty())
+        throw std::runtime_error("35b: --spec > 0 requires --mtp");
     if (a.vision && !fnx::env_flag("FNX_Q35_IMAGE_BATCH_PLE"))
         throw std::runtime_error("35b: --vision requires FNX_Q35_IMAGE_BATCH_PLE=1");
-    (void) fnx::batch_drafts();   // refuses a request to use MTP before reading the file
+    (void) fnx::batch_drafts();
 #else
     if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
 #endif
@@ -460,13 +462,13 @@ struct Server {
 
     std::unique_ptr<fnx::Session> make_session(int lane) {
 #if FNX_35B
-        // The length is unused in the non-speculative path; Session's accepted K range starts at one.
-        auto s = std::make_unique<fnx::Session>(e, 1, 0, EOS, 248045, cache, lane);
-        s->speculate = false;
-        return s;
-#else
-        return std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, lane);
+        if (a.K <= 0 && a.lookup <= 0) {
+            auto s = std::make_unique<fnx::Session>(e, 1, 0, EOS, 248045, cache, lane);
+            s->speculate = false;
+            return s;
+        }
 #endif
+        return std::make_unique<fnx::Session>(e, std::max(1, a.K), a.lookup, EOS, 248045, cache, lane);
     }
 
     // the slot's lane and session, made on first use (lane 0 is slot 0's from the start, but lanes move between
@@ -847,10 +849,12 @@ struct Server {
         const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st);
         done_line(st, f);
         std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
-                             "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round)\n",
+                             "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round: verify %.2f draft %.2f [%.2f calls] commit %.2f)\n",
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
-                     st.decode_ms / std::max(1, st.rounds));
+                     st.decode_ms / std::max(1, st.rounds), st.verify_ms / std::max(1, st.rounds),
+                     st.draft_ms / std::max(1, st.rounds), (double) st.draft_calls / std::max(1, st.rounds),
+                     st.commit_ms / std::max(1, st.rounds));
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
     }
@@ -1057,9 +1061,7 @@ int main(int argc, char** argv) {
     std::optional<fnx::Engine> e;
     try {
         m.emplace(a.gguf.c_str());
-#if !FNX_35B
-        mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
-#endif
+        if (!a.mtp_dir.empty()) mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         e.emplace(*m, a.max_ctx, a.batch);
         if (mtp) e->mtp_attach(*mtp);
     } catch (const std::exception& ex) {

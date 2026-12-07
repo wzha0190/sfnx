@@ -119,22 +119,67 @@ template <> struct MmTile<GGML_TYPE_Q4_K> {
     __device__ __forceinline__ void put(int k0, int, __half* sw) const { mm_put_k<false>(hd, qv, qv, live, k0, sw); }
 };
 #if FNX_35B
-struct Q35MmaHalf {
-    __host__ __device__ float operator()(uint16_t x) const { return __half2float(__half{__half_raw{x}}); }
-};
 template <> struct MmTile<GGML_TYPE_Q6_K> {
-    __half v[32];
+    uint16_t ql[16], qh[16], d_raw;
+    int8_t sc0, sc1;
+    bool live;
     __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
-        const int row = row0 + mm_kq_row(), col = k0 + 32 * mm_kq_part();
-        const uint8_t* b = reinterpret_cast<const uint8_t*>(we + (size_t) (row < nrows ? row : 0) * row_a) + col / 256 * 210;
+        const int r = mm_kq_row(), i = mm_kq_part(), row = row0 + r;
+        live = row < nrows;
+        if (live) {
+            const int sb = ((k0 & 255) >> 5) + i;  // 0..7 (32-weight quarter in 256-block)
+            const int group = sb >> 2, quarter = sb & 3;
+            const uint8_t* b = reinterpret_cast<const uint8_t*>(we + (size_t) row * row_a) + (size_t) (k0 >> 8) * 210;
+            const uint16_t* pql = reinterpret_cast<const uint16_t*>(b + group * 64 + (quarter & 1) * 32);
+            const uint16_t* pqh = reinterpret_cast<const uint16_t*>(b + 128 + group * 32);
 #pragma unroll
-        for (int j = 0; j < 32; ++j)
-            v[j] = __float2half_rn(row < nrows ? q35::q6_k_value(b, col % 256 + j, Q35MmaHalf{}) : 0.f);
+            for (int l = 0; l < 16; ++l) {
+                ql[l] = __ldg(pql + l);
+                qh[l] = __ldg(pqh + l);
+            }
+            sc0 = (int8_t) __ldg(b + 192 + sb * 2);
+            sc1 = (int8_t) __ldg(b + 192 + sb * 2 + 1);
+            d_raw = __ldg(reinterpret_cast<const uint16_t*>(b + 208));
+        }
     }
-    __device__ __forceinline__ void put(int, int, __half* sw) const {
-        __half* dst = sw + mm_kq_row() * MM_LD + mm_kq_part() * 32;
+    __device__ __forceinline__ void put(int k0, int, __half* sw) const {
+        const int r = mm_kq_row(), i = mm_kq_part();
+        __half2 out0[8], out1[8];
+        if (live) {
+            const int sb = ((k0 & 255) >> 5) + i;
+            const int quarter = sb & 3;
+            const int ql_sh = (quarter >> 1) * 4, qh_sh = quarter * 2;
+            const float d = __half2float(__ushort_as_half(d_raw));
+            const __half2 ds0 = __float2half2_rn(d * (float) sc0);
+            const __half2 ds1 = __float2half2_rn(d * (float) sc1);
+            const __half2 k1056 = __half2half2(__ushort_as_half(0x6420));   // 1024 + 32
 #pragma unroll
-        for (int j = 0; j < 32; ++j) dst[j] = v[j];
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t ql4 = (uint32_t) ql[2 * w] | ((uint32_t) ql[2 * w + 1] << 16);
+                const uint32_t qh4 = (uint32_t) qh[2 * w] | ((uint32_t) qh[2 * w + 1] << 16);
+                const uint32_t a = ((ql4 >> ql_sh) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh) & 0x03030303u) << 4);
+                __half2 x0, x1;
+                mm_bytes_h2(a, k1056, x0, x1);
+                out0[2 * w] = __hmul2(x0, ds0);
+                out0[2 * w + 1] = __hmul2(x1, ds0);
+            }
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t ql4 = (uint32_t) ql[8 + 2 * w] | ((uint32_t) ql[8 + 2 * w + 1] << 16);
+                const uint32_t qh4 = (uint32_t) qh[8 + 2 * w] | ((uint32_t) qh[8 + 2 * w + 1] << 16);
+                const uint32_t a = ((ql4 >> ql_sh) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh) & 0x03030303u) << 4);
+                __half2 x0, x1;
+                mm_bytes_h2(a, k1056, x0, x1);
+                out1[2 * w] = __hmul2(x0, ds1);
+                out1[2 * w + 1] = __hmul2(x1, ds1);
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) out0[l] = out1[l] = __float2half2_rn(0.f);
+        }
+        __half* dst = sw + r * MM_LD + i * 32;
+        mm_store8(dst, out0);
+        mm_store8(dst + 16, out1);
     }
 };
 #endif
@@ -287,12 +332,14 @@ constexpr size_t mm_smem() { return std::max(sizeof(__half) * (BM + PF_JOB) * MM
 // k-step, summed at the end.
 template <int TYPE, int BM>
 __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __restrict__ jobs, const int* __restrict__ njobs,
-                                                        const __half* __restrict__ x, int ldx, float* __restrict__ out) {
+                                                        const __half* __restrict__ x, int ldx, float* __restrict__ out,
+                                                        int k_start = 0, int k_end = 0) {
     using namespace nvcuda;
     constexpr int WR = BM / 32, WT = MM_THREADS / 32 / WR, TT = 4 / WT, NP = BM / MM_PASS, LO = 16 * TT;
     static_assert(WR * WT == MM_THREADS / 32 && TT * WT == 4 && NP * MM_PASS == BM, "warp layout");
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
+    if (k_end <= 0) k_end = w.ncols;
     __shared__ BigJob jb;
     extern __shared__ __align__(32) __half smem[];   // the weight tile (BM rows), then the activation rows (PF_JOB)
     __half* sw = smem;
@@ -322,16 +369,16 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
     MmX xt;
     xt.rows(jb, nt);
 #pragma unroll
-    for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * MM_PASS, 0, min(MM_KC, w.ncols));
-    xt.fetch(x, ldx, 0, min(MM_KC, w.ncols));
-    for (int k0 = 0; k0 < w.ncols; k0 += MM_KC) {
-        const int kc = min(MM_KC, w.ncols - k0);
+    for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * MM_PASS, k_start, min(MM_KC, k_end - k_start));
+    xt.fetch(x, ldx, k_start, min(MM_KC, k_end - k_start));
+    for (int k0 = k_start; k0 < k_end; k0 += MM_KC) {
+        const int kc = min(MM_KC, k_end - k0);
 #pragma unroll
         for (int p = 0; p < NP; ++p) wt[p].put(k0, kc, sw + p * MM_PASS * MM_LD);
         xt.put(kc, sx);
         __syncthreads();
-        if (k0 + MM_KC < w.ncols) {
-            const int kn = min(MM_KC, w.ncols - k0 - MM_KC);
+        if (k0 + MM_KC < k_end) {
+            const int kn = min(MM_KC, k_end - k0 - MM_KC);
 #pragma unroll
             for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * MM_PASS, k0 + MM_KC, kn);
             xt.fetch(x, ldx, k0 + MM_KC, kn);

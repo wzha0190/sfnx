@@ -80,8 +80,13 @@ __global__ void ngram_wait_copy_k(const volatile unsigned* flag, const int* ctl,
 }  // namespace
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+#if FNX_35B
+    compact_snapshots_ = !env_flag("FNX_Q35_GDN_CPU_ORDER") && env_int("FNX_RM400_COMPACT_SNAPSHOTS", 1) != 0;
+    mtp_last_row_only_ = env_int("FNX_RM400_MTP_LAST_ROW", 1) != 0;
+#else
     compact_snapshots_ = env_flag("FNX_RM400_COMPACT_SNAPSHOTS");
     mtp_last_row_only_ = env_flag("FNX_RM400_MTP_LAST_ROW");
+#endif
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
     for (const char* k : {"FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_SCORE_MIB", "FNX_PF_WINDOWS", "FNX_PF_SCORES",
@@ -968,13 +973,16 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
 // out[t][r] = W[r] . y[t]: the split Q8_0 kernel, or mmvq for other types
 void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
     if (W.s.q) q8s_gemv(W.s, W.n_out, W.n_in, y, out, W.n_out, T, b.st);
+#if FNX_35B
+    else if ((W.type == T_Q4_K || W.type == T_Q6_K) && !W.ep && W.n_in % 256 == 0) q35_dense_fast(W, y, out, T, b.st);
+#endif
     else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
 }
 
 // 2026-11-18: batched windows can use the single-window projection
 // kernels too; all of these projections are independent by input row.
 static bool batch_fused_projections() {
-    static const bool fused = env_int("FNX_RM400_BATCH_FUSED", 0) != 0;
+    static const bool fused = env_int("FNX_RM400_BATCH_FUSED", FNX_35B ? 1 : 0) != 0;
     return fused;
 }
 
@@ -1026,6 +1034,8 @@ void Engine::q35_gdn_output(int T, CardBuf& b, const CardW& w, const LayerW& L, 
         q35_mixer_collect(T, logical_rows, row_offset, b, w, L, b.q35_rec_out, b.bo_a, (const unsigned*) (b.ctl + 1));
     else if (b.q35_rec_q8k) q35_recurrent_q8k(L.ssm_out, b.q35_rec_out, w.nv() * HS, b.q35_rec_q8k, b.bo_a, T, b.st);
     else if (b.q35_mmq) q35_mmq_project(L.ssm_out, b.q35_rec_out, w.nv() * HS, w.ssm_pack32, b.q35_mmq, b.bo_a, T, b.st);
+    else if (L.ssm_out.type == T_Q4_K && !L.ssm_out.ep && w.ssm_pack32)
+        q35_ssm_out_fast(L.ssm_out, b.xq, w.ssm_pack32, w.nv() * HS, b.bo_a, T, b.st);
     else dense(L.ssm_out, ssm_out_xq(b, w, T), b.bo_a, b, T);
 }
 
@@ -1094,7 +1104,11 @@ void Engine::q35_head_project(int T, CardBuf& b, const CardW& w) {
 
 bool Engine::gdn_project_fused(int T, int nv, CardBuf& b, const LayerW& L) {
 #if FNX_35B
-    if (b.q35_mmq || b.q35_qkvz_q8k) return false;
+    if (b.q35_mmq || b.q35_qkvz_q8k || b.q35_qkvz_cpu_order || env_flag("FNX_Q35_AB_BF16")) return false;
+    if ((L.qkvz.type == T_Q4_K || L.qkvz.type == T_Q6_K) && !L.qkvz.ep && L.qkvz.n_in == N) {
+        q35_dense_fast(L.qkvz, b.xq, b.qkvz, T, b.st, L.ab, b.mixed, b.ab, 2 * nv);
+        return true;
+    }
 #endif
     if (!L.qkvz.s.q || 2 * nv > 160 || L.qkvz.n_out < 4096 || L.qkvz.n_out >= 8192) return false;
     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
@@ -1102,6 +1116,14 @@ bool Engine::gdn_project_fused(int T, int nv, CardBuf& b, const LayerW& L) {
 }
 
 void Engine::attn_project(int T, CardBuf& b, const LayerW& L, bool fuse) {
+#if FNX_35B
+    if (fuse && (L.wq.type == T_Q4_K || L.wq.type == T_Q6_K) && (L.wk.type == T_Q4_K || L.wk.type == T_Q6_K) &&
+        (L.wv.type == T_Q4_K || L.wv.type == T_Q6_K) && !L.wq.ep && !L.wk.ep && !L.wv.ep &&
+        L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in && L.wq.n_in % 256 == 0) {
+        q35_qkv_fast(L.wq, L.wk, L.wv, b.xq, b.qg, b.k, b.v, T, b.st);
+        return;
+    }
+#endif
     if (fuse && L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
         L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {   // q, k and v in one launch (compiled for 8192 rows and more)
         const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
@@ -1160,19 +1182,46 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         ring_sum(b.ring, b.bo_f, T, tag, call, b.st);
         return;
     }
-    router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st);
     if (b.q35_mmq_trunk) {
+        router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st,
+                     nullptr, -1, nullptr, nullptr, 0, nullptr, nullptr, L.router_f16);
         q35_mmq_ffn(L.gu_e, L.down_e, L.gu_e_stride, L.down_e_stride, b.topi, b.mixed,
                     b.q35_mmq, b.gu, b.part, w.ff_pack_at, T, b.st);
         q35_mmq_ffn(L.sh_gu, L.sh_down, 0, 0, nullptr, b.mixed, b.q35_mmq, b.sh_gu,
                     b.part + (size_t) P * N, w.ff_pack_at, T, b.st);
     } else {
-        moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr, q4k_sums);
-        q35_ff_q8_1(b.gu, b.ff_xq, ffs, w.ff_pack_cols, w.ff_pack_at, P, b.st);
-        mmvq(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.ff_xq, b.part, N, b.st);
-        dense(L.sh_gu, b.xq, b.sh_gu, b, T);
-        q35_ff_q8_1(b.sh_gu, b.ff_xq, ffs, w.ff_pack_cols, w.ff_pack_at, T, b.st);
-        dense(L.sh_down, b.ff_xq, b.part + (size_t) P * N, b, T);
+        const bool fast_dn = T <= 8 && ffs / 32 <= 8 && (L.down_e.type == T_Q4_K || L.down_e.type == T_Q6_K);
+        const bool fast_sh = T <= 8 && ffs / 32 <= 8 && (L.sh_gu.type == T_Q4_K || L.sh_gu.type == T_Q6_K) &&
+                             (L.sh_down.type == T_Q4_K || L.sh_down.type == T_Q6_K);
+        if (fast_sh) {
+            // Overlap shared expert on b.st2 concurrently with router + routed MoE on b.st
+            ck(cudaEventRecord(b.fork, b.st), "fork");
+            ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
+            q35_dense_fast(L.sh_gu, b.xq, b.sh_gu, T, b.st2);
+            q35_moe_down_fused(L.sh_down, 0, ffs, w.ff_pack_at, b.dense[T], nullptr, 1, T, b.sh_gu,
+                               b.part + (size_t) P * N, b.st2);
+            ck(cudaEventRecord(b.join, b.st2), "join");
+        }
+        router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st,
+                     nullptr, -1, nullptr, nullptr, 0, nullptr, nullptr, L.router_f16);
+        if (T <= 8 && L.gu_e.type == T_Q4_K && !L.gu_e.ep && !q4k_sums) {
+            q35_moe_gu_fast(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, b.xq, b.gu, b.st);
+        } else {
+            moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr, q4k_sums);
+        }
+        if (fast_dn) {
+            q35_moe_down_fused(L.down_e, L.down_e_stride, ffs, w.ff_pack_at, b.jobs_dn, b.njobs, P, T, b.gu, b.part, b.st);
+        } else {
+            q35_ff_q8_1(b.gu, b.ff_xq, ffs, w.ff_pack_cols, w.ff_pack_at, P, b.st);
+            mmvq(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.ff_xq, b.part, N, b.st);
+        }
+        if (fast_sh) {
+            ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+        } else {
+            dense(L.sh_gu, b.xq, b.sh_gu, b, T);
+            q35_ff_q8_1(b.sh_gu, b.ff_xq, ffs, w.ff_pack_cols, w.ff_pack_at, T, b.st);
+            dense(L.sh_down, b.ff_xq, b.part + (size_t) P * N, b, T);
+        }
     }
 #else
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed

@@ -453,10 +453,17 @@ struct Up {
         return w;
     }
 #if FNX_35B
-    Q8S q35_hc(const Tensor& t) {
+    Q8S q35_hc(const Tensor& t, size_t q8_elems = 0) {
         if (t.type != T_BF16) throw std::runtime_error(t.name + ": expected native BF16 HC");
         Q8S w;
         w.bf16 = put<uint16_t>(t.data, t.nbytes);
+        static const bool use_q8 = !env_flag("FNX_Q35_HC_BF16") && env_int("FNX_Q35_HC_Q8", 1) != 0;
+        if (use_q8) {
+            const size_t n = q8_elems ? q8_elems : (size_t) t.ne[0] * t.ne[1];
+            Q8S q = q8split_bf16(reinterpret_cast<const uint16_t*>(t.data), n);
+            w.q = q.q;
+            w.d = q.d;
+        }
         return w;
     }
     DW q35_cols(const Tensor& t, const q35::PackedColumns& plan) {
@@ -617,6 +624,22 @@ struct Up {
         h.insert(h.end(), (const float*) t2.data, (const float*) t2.data + t2.ne[0] * t2.ne[1]);
         return put<float>(h.data(), h.size() * 4);
     }
+#if FNX_35B
+    // f32 tensors' rows one after another, converted to f16 in VRAM
+    uint16_t* f16_cat(const Tensor& t1, const Tensor& t2, size_t row_floats) {
+        if (t1.type != T_F32 || t2.type != T_F32 || t1.ne[0] != t2.ne[0]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
+        if ((size_t) t1.ne[0] != row_floats)
+            throw std::runtime_error(t1.name + " is " + std::to_string(t1.ne[0]) + " floats a row, not the " + std::to_string(row_floats) +
+                                     " its reader takes");
+        const size_t n1 = (size_t) t1.ne[0] * t1.ne[1], n2 = (size_t) t2.ne[0] * t2.ne[1];
+        std::vector<uint16_t> h(n1 + n2);
+        const float* p1 = (const float*) t1.data;
+        const float* p2 = (const float*) t2.data;
+        for (size_t i = 0; i < n1; ++i) h[i] = f32_to_f16(p1[i]);
+        for (size_t i = 0; i < n2; ++i) h[n1 + i] = f32_to_f16(p2[i]);
+        return put<uint16_t>(h.data(), h.size() * 2);
+    }
+#endif
     // per expert: every row, input blocks [b0, b1) (down), expert-major
     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
         const TypeInfo ti = block32(t);
@@ -839,7 +862,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         for (int h = 0; h < 2; ++h) {
             w.hc_norm[h] = up.f32(L(l, (std::string(hp[h]) + "norm.weight").c_str()), D);
 #if FNX_35B
-            w.hc_down[h] = up.q35_hc(L(l, (std::string(hp[h]) + "down_inject.weight").c_str()));
+            w.hc_down[h] = up.q35_hc(L(l, (std::string(hp[h]) + "down_inject.weight").c_str()), (size_t) LR * D);
             w.hc_up[h] = up.q35_hc(L(l, (std::string(hp[h]) + "up.weight").c_str()));
             w.hc_inj[h] = const_cast<uint16_t*>(w.hc_down[h].bf16 + (size_t) LR * D);
 #else
@@ -855,6 +878,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                                      std::to_string(gs.ne[1]) + ", not the " + std::to_string(NEXP) +
                                      " gate rows and 1 shared row k_router_route reads");
         w.router = up.f32_cat(gi, gs, N);
+#if FNX_35B
+        if (!env_flag("FNX_Q35_ROUTER_F32")) w.router_f16 = up.f16_cat(gi, gs, N);
+#endif
         if (!is_attn(l)) {
 #if FNX_35B
             w.qkvz = up.rows(L(l, "attn_qkv_gate.weight"), q35_plan.recurrent.qkvz);
@@ -1247,7 +1273,7 @@ Mtp::Mtp(const Model& m, const std::string& file, const std::string& vocab_file)
                 for (int h = 0; h < 2; ++h) {
                     const std::string hc = h == 0 ? "hc_attn_" : "hc_ffn_";
                     l.hc_norm[h] = up.f32(t(hc + "norm.weight"), D);
-                    l.hc_down[h] = up.q35_hc(t(hc + "down_inject.weight"));
+                    l.hc_down[h] = up.q35_hc(t(hc + "down_inject.weight"), (size_t) LR * D);
                     l.hc_up[h] = up.q35_hc(t(hc + "up.weight"));
                     l.hc_inj[h] = const_cast<uint16_t*>(l.hc_down[h].bf16 + (size_t) LR * D);
                 }
@@ -1262,6 +1288,8 @@ Mtp::Mtp(const Model& m, const std::string& file, const std::string& vocab_file)
                 l.idx_qn = up.f32(t("indexer.q_norm.weight"), QSA_KEY);
                 l.idx_kn = up.f32(t("indexer.k_norm.weight"), QSA_KEY);
                 l.router = up.f32_cat(t("ffn_gate_inp.weight"), t("ffn_gate_inp_shexp.weight"), N);
+                if (!env_flag("FNX_Q35_ROUTER_F32"))
+                    l.router_f16 = up.f16_cat(t("ffn_gate_inp.weight"), t("ffn_gate_inp_shexp.weight"), N);
                 l.gu_e = up.expert_rows2(t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), w.ff0, w.ff1, l.gu_e_stride);
                 l.down_e = up.q35_cols(t("ffn_down_exps.weight"), plan.expert_out);
                 l.down_e.n_out = N;

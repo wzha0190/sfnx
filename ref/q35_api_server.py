@@ -24,6 +24,12 @@ def main():
     p.add_argument("evidence", type=Path)
     p.add_argument("--work", type=Path, help="isolated native source and binaries")
     p.add_argument("--projector", type=Path)
+    p.add_argument("--mtp", type=Path, help="native 35B MTP sidecar GGUF")
+    p.add_argument("--spec", type=int, default=0, help="MTP speculative draft chain length")
+    p.add_argument("--lookup", type=int, default=0, help="n-gram prompt lookup length")
+    p.add_argument("--ring-f32", type=int, default=1, choices=(0, 1), help="FNX_RING_F32 setting")
+    p.add_argument("--batch-drafts", default="0", choices=("0", "lookup", "1"), help="FNX_BATCH_DRAFTS setting")
+    p.add_argument("--max-context", type=int, default=4096)
     a = p.parse_args()
     # The outer transaction owns this group. The sFNX frontend's engine uses
     # its separate lifeline process group with a kernel parent-death signal.
@@ -34,7 +40,10 @@ def main():
         p.error("--projector is required for vision and unused for text")
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES="0,1,2",
                PYTHONDONTWRITEBYTECODE="1", HF_HUB_OFFLINE="1", FNX_35B_TRIAL="1", FNX_KV8="0",
-               FNX_RING_F32="1", FNX_NGRAM="ram", FNX_BATCH_DRAFTS="0", FNX_PF_ROWS="512")
+               FNX_RING_F32=str(a.ring_f32), FNX_NGRAM="ram", FNX_BATCH_DRAFTS=str(a.batch_drafts),
+               FNX_PF_ROWS=os.environ.get("FNX_PF_ROWS", "2048"),
+               FNX_PF_F16ACC=os.environ.get("FNX_PF_F16ACC", "0"),
+               FNX_RM400_MTP_LAST_ROW="1")
     if not native:
         mode = a.backend.removeprefix("llama-")
         control = [str(a.stage / "ref-sm70-cuda129/bin/llama-server"), "-m", str(a.model),
@@ -49,9 +58,13 @@ def main():
             control += ["-fa", "on", "--fit", "off"]
     else:
         config = a.evidence / ("sfnx-vision-config.json" if vision else "sfnx-hot-config.json")
+        sfnx_args = ["--native", str(a.model), "--max-context", str(a.max_context),
+                     "--spec", str(a.spec), "--lookup", str(a.lookup),
+                     "--conversation-cache-mib", "1024" if vision else "0"]
+        if a.mtp is not None:
+            sfnx_args.extend(["--mtp", str(a.mtp)])
         options = dict(exe="bin/sfnx", cwd=str(work), tokenizer=str(a.stage / "q35-tokenizer"),
-                       args=["--native", str(a.model), "--max-context", "4096",
-                             "--spec", "0", "--lookup", "0", "--conversation-cache-mib", "1024" if vision else "0"],
+                       args=sfnx_args,
                        model_name=ALIAS, parallel=3 if vision else 2, api_monitor=False, repeat_stop_tokens=0)
         engine_log = a.evidence / f"{a.backend}.engine.log"
         engine_log.touch(exist_ok=False)

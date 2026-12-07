@@ -78,6 +78,14 @@ void q35_mmq_ffn(const DW& gu, const DW& down, size_t gu_stride, size_t down_str
                   const float* x, void* packed, float* gu_out, float* part, int at, int rows, void* st);
 void q35_pack_q8_1(const void* src, void* dst, const int* from, int live, int padded, int rows, void* st);
 void q35_ff_q8_1(const float* gu, void* hq, int live, int padded, int at, int rows, void* st);
+void q35_dense_fast(const DW& W, const void* y, float* out, int T, void* st,
+                    const float* ab_W = nullptr, const float* ab_x = nullptr, float* ab_out = nullptr, int ab_rows = 0);
+void q35_qkv_fast(const DW& wq, const DW& wk, const DW& wv, const void* y, float* qg, float* k, float* v, int T, void* st);
+void q35_ssm_out_fast(const DW& W, const void* y, const int* pack32, int live_cols, float* out, int T, void* st);
+void q35_moe_gu_fast(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int njobs_max, int T,
+                     const void* y, float* out, void* st);
+void q35_moe_down_fused(const DW& W, size_t w_stride, int ffs, int ff_at, const Job* jobs, const int* njobs,
+                        int njobs_max, int T, const float* gu, float* out, void* st);
 void q35_ff_half(const float* gu, uint16_t* h, int live, int padded, int at, int rows, void* st);
 #endif
 // registers the split twin of a q8_1 activation buffer [q8, q8 + bytes): row r of n columns has its values at
@@ -350,7 +358,7 @@ void ple_post(float* R, const float* key, const float* value, const float* nk, c
 // sh_gu (rows sh_rows < 4096): the shared expert's gate|up over the q8_1 rows sh_y into sh_out, in the same launch
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr, const Q8S* sh_gu = nullptr,
-                  int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr);
+                  int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr, const uint16_t* W16 = nullptr);
 // gu rows of 2*ffs: [gate | up] (A: per-expert stacked rows, stride sa). sh_down (Q4_K experts only): the shared
 // expert's swiglu of sh_gu ([T][2 * sh_ffs]) and down (N rows) into sh_out (row stride N), in the same launch
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
@@ -368,7 +376,8 @@ void q35_down_q8_big(const DW& A, size_t sa, const BigJob* jobs, const int* njob
 // f16 swiglu rows [pair][ff] that swiglu_h16 writes from gate|up's output
 void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st);
 void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st);
-void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st);
+void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st,
+                  int k_start = 0, int k_end = 0);
 // a decode window's layer with an ExpertCache (model.hpp): the experts router_route's plan listed copied in from RAM to
 // their new slots by a grid of the SMs (wide 16-byte reads; the MoE kernels' own reads over the link are latency-bound).
 // With jobs, the plan runs here first, a launch of its own (when router_route did not plan)

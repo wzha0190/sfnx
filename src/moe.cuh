@@ -10,7 +10,7 @@ namespace {
 // a warp per row. The last block to finish selects each token's top 10 by logit (softmax is monotonic; ties: the lower
 // index), a warp per token, the weights the selected softmax renormalized (exp(l - l_max) over the ten), and builds
 // the jobs; with an ExpertCache (ec.n_slots) its first warp then plans the layer's slots (cache_plan).
-constexpr int RR_THREADS = 256, RR_WPR = 2, RR_ROWS = RR_THREADS / 32 / RR_WPR;   // two warps per logit row
+constexpr int RR_THREADS = 256, RR_WPR = FNX_35B ? 4 : 2, RR_ROWS = RR_THREADS / 32 / RR_WPR;   // warps per logit row
 
 // one warp: the layer's jobs whose experts are in a slot keep it (ref 2: not to be taken); each other one takes the
 // slot of the layer's pool that the pool's CLOCK hand reaches first with ref 0 (a ref 1 it passes drops to 0), its old
@@ -70,12 +70,13 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     }
 }
 
-template <int T, bool FAST_WINNER = false>
+template <int T, bool FAST_WINNER = false, bool F16W = false>
 __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __restrict__ W, const float* __restrict__ x,
                                                             float* __restrict__ logits, int* __restrict__ topi,
                                                             float* __restrict__ topw, Job* __restrict__ gu, Job* __restrict__ dn,
                                                             int* __restrict__ njobs, unsigned* __restrict__ counter,
-                                                            const ExpertCache ec, int layer, int* list, const ShexpUp su) {
+                                                            const ExpertCache ec, int layer, int* list, const ShexpUp su,
+                                                            const uint16_t* __restrict__ W16 = nullptr) {
     static_assert(RR_THREADS == Q8S_THREADS, "the shared expert's q8s blocks in the router's launch");
     constexpr int NC = N / 4 / 32 / RR_WPR, L = NEXP + 1;   // float4 chunks per lane
     const int nrr = (int) gridDim.x - su.blocks;              // the router's own blocks; the shared expert's after them
@@ -87,36 +88,77 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     const int row = blockIdx.x * RR_ROWS + rw;
     __shared__ float rsum[T][RR_THREADS / 32];
     if (row < L) {
-        const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + half * NC * 32;
-        float4 wv[NC];
+        if constexpr (F16W) {
+            // 128-bit coalesced uint4 FP16 loads (2 x uint4 = 16 FP16 weights per lane for RR_WPR=4, N=2048).
+            constexpr int NC4 = NC / 2;
+            const uint4* w4 = reinterpret_cast<const uint4*>(W16 + (size_t) row * N) + half * NC4 * 32;
+            uint4 wv[NC4];
 #pragma unroll
-        for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
-        // unrolled over the tokens: each pair's x loads and sums run beside the others' (rolled, the pairs waited on
-        // each other: one wave of blocks, so latency set the time). Each logit's summation order is unchanged
+            for (int i = 0; i < NC4; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
 #pragma unroll
-        for (int t = 0; t < T; t += 2) {
-            const bool two = t + 1 < T;
-            const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + half * NC * 32;
-            const float4* y4 = two ? x4 + N / 4 : x4;
-            float a = 0.f, c = 0.f;
+            for (int t = 0; t < T; t += 2) {
+                const bool two = t + 1 < T;
+                const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + half * NC * 32;
+                const float4* y4 = two ? x4 + N / 4 : x4;
+                float a = 0.f, c = 0.f;
 #pragma unroll
-            for (int i = 0; i < NC; ++i) {
-                const float4 b = x4[i * 32 + lane], d = y4[i * 32 + lane];
-                a += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
-                c += wv[i].x * d.x + wv[i].y * d.y + wv[i].z * d.z + wv[i].w * d.w;
+                for (int i = 0; i < NC4; ++i) {
+                    const int idx = (i * 32 + lane) * 2;
+                    const float4 b0 = x4[idx], b1 = x4[idx + 1];
+                    const float4 d0 = y4[idx], d1 = y4[idx + 1];
+                    const float2 w0 = __half22float2(*reinterpret_cast<const __half2*>(&wv[i].x));
+                    const float2 w1 = __half22float2(*reinterpret_cast<const __half2*>(&wv[i].y));
+                    const float2 w2 = __half22float2(*reinterpret_cast<const __half2*>(&wv[i].z));
+                    const float2 w3 = __half22float2(*reinterpret_cast<const __half2*>(&wv[i].w));
+                    a += (w0.x * b0.x + w0.y * b0.y + w1.x * b0.z + w1.y * b0.w) +
+                         (w2.x * b1.x + w2.y * b1.y + w3.x * b1.z + w3.y * b1.w);
+                    c += (w0.x * d0.x + w0.y * d0.y + w1.x * d0.z + w1.y * d0.w) +
+                         (w2.x * d1.x + w2.y * d1.y + w3.x * d1.z + w3.y * d1.w);
+                }
+                a = wsum(a);
+                c = wsum(c);
+                if (lane == 0) {
+                    rsum[t][warp] = a;
+                    if (two) rsum[t + 1][warp] = c;
+                }
             }
-            a = wsum(a);
-            c = wsum(c);
-            if (lane == 0) {
-                rsum[t][warp] = a;
-                if (two) rsum[t + 1][warp] = c;
+        } else {
+            const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + half * NC * 32;
+            float4 wv[NC];
+#pragma unroll
+            for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+            // unrolled over the tokens: each pair's x loads and sums run beside the others' (rolled, the pairs waited on
+            // each other: one wave of blocks, so latency set the time). Each logit's summation order is unchanged
+#pragma unroll
+            for (int t = 0; t < T; t += 2) {
+                const bool two = t + 1 < T;
+                const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + half * NC * 32;
+                const float4* y4 = two ? x4 + N / 4 : x4;
+                float a = 0.f, c = 0.f;
+#pragma unroll
+                for (int i = 0; i < NC; ++i) {
+                    const float4 b = x4[i * 32 + lane], d = y4[i * 32 + lane];
+                    a += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
+                    c += wv[i].x * d.x + wv[i].y * d.y + wv[i].z * d.z + wv[i].w * d.w;
+                }
+                a = wsum(a);
+                c = wsum(c);
+                if (lane == 0) {
+                    rsum[t][warp] = a;
+                    if (two) rsum[t + 1][warp] = c;
+                }
             }
         }
     }
     __syncthreads();
     for (int q = e; q < T * RR_ROWS; q += RR_THREADS) {
         const int t = q / RR_ROWS, r = q % RR_ROWS, lrow = blockIdx.x * RR_ROWS + r;
-        if (lrow < L) logits[(size_t) t * L + lrow] = rsum[t][r * RR_WPR] + rsum[t][r * RR_WPR + 1];
+        if (lrow < L) {
+            float s = 0.f;
+#pragma unroll
+            for (int w = 0; w < RR_WPR; ++w) s += rsum[t][r * RR_WPR + w];
+            logits[(size_t) t * L + lrow] = s;
+        }
     }
     __shared__ bool last;
     __threadfence();
@@ -177,10 +219,53 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
         }
         if (lane < TOPK) topw[t * TOPK + lane] = wk / z;
     }
+    constexpr int P = T * TOPK;
+#if FNX_35B
+    if constexpr (T == 1) {
+        // Every picked expert for a single token is distinct: zero barriers, zero atomics!
+        if (warp == 0 && lane < TOPK) {
+            const int exk = ex[lane];
+            gu[lane].w = dn[lane].w = exk;
+            gu[lane].n = dn[lane].n = 1;
+            gu[lane].y[0] = 0;
+            gu[lane].out[0] = dn[lane].y[0] = dn[lane].out[0] = lane;
+            if (lane == 0) {
+                njobs[0] = TOPK;
+                *counter = 0u;
+            }
+        }
+        return;
+    } else if constexpr (P <= 32) {
+        // Volta hardware __match_any_sync deduplicates all P <= 32 picks in 1 warp with zero atomics!
+        __syncthreads();
+        if (warp == 0) {
+            const unsigned active = P == 32 ? 0xffffffffu : ((1u << P) - 1u);
+            if (lane < P) {
+                const int my_ex = ex[lane];
+                const unsigned peers = __match_any_sync(active, my_ex);
+                const int first_lane = __ffs(peers) - 1;
+                const bool is_first = (lane == first_lane);
+                const unsigned first_mask = __ballot_sync(active, is_first);
+                const int my_job = __popc(first_mask & ((1u << first_lane) - 1u));
+                const int my_slot = __popc(peers & ((1u << lane) - 1u));
+                if (is_first) {
+                    gu[my_job].w = dn[my_job].w = my_ex;
+                    gu[my_job].n = dn[my_job].n = __popc(peers);
+                }
+                gu[my_job].y[my_slot] = lane / TOPK;
+                gu[my_job].out[my_slot] = dn[my_job].y[my_slot] = dn[my_job].out[my_slot] = lane;
+                if (lane == 0) {
+                    njobs[0] = __popc(first_mask);
+                    *counter = 0u;
+                }
+            }
+        }
+        return;
+    }
+#endif
     __syncthreads();
     // jobs: one per distinct expert, numbered in the order of each expert's first pick; a pair takes the next slot of
     // its expert's job (the order of a job's rows does not matter)
-    constexpr int P = T * TOPK;
     __shared__ int firstpair[NEXP], slots[NEXP], jobof[NEXP];
     // 2026-11-18: compact first picks in pair order using one ballot
     // per warp, rather than rescanning the preceding pairs per first pick.
