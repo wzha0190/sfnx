@@ -40,3 +40,17 @@ at 1,080 MHz HBM2 (`NDIV 80`) with Huihui Qwen3.8-Flash-Next `UD-Q4_K_XL-V2`.
 - [`sfnx-rm400-sm70-min5-2026-12-14.patch`](sfnx-rm400-sm70-min5-2026-12-14.patch):
   exact upstream-relative patch (`ARCH=70 FNX_NCARD=3`).
 - [`min5-1080-hot.json`](min5-1080-hot.json): live hot one-pass result.
+
+## Follow-up diagnostics & live lab decode @ 1,080 MHz (minimal 5-change build)
+
+- **Lab decode (`decode 256 6 0 code1,prose2,edit1`, zero lookup drafts):**
+  - `edit1`: **292.9 tok/s** (5.45 tok/round, 18.60 ms/round; verify 15.29 ms, drafts 3.27 ms)
+  - `code1`: **253.1 tok/s** (3.88 tok/round, 15.33 ms/round; verify 13.12 ms, drafts 2.18 ms)
+  - `prose2` (served sampling, seeds 1–5): **154.8 tok/s** (2.04 tok/round, 13.17 ms/round)
+- **Rejected `Q5_1` load-time SoA repacking microbenchmark (`35` experts × `2560` rows × `NB=7`, `T=5`):**
+  - Current GGUF AoS (unpack-once + `NB=7`): `30.09 µs/layer` (`500.3 GB/s`)
+  - Coalesced Volta SoA (same 24 B/block): `27.11 µs/layer` (`555.3 GB/s`, `1.11×`) — saves only `0.143 ms` across 48 layers (~1.1% end-to-end ceiling); rejected as below ROI for a loader + cache rewrite.
+- **Rejected MTP 2-branch / 4-branch tree drafting diagnostic:**
+  - `edit1`: top-1 **93.0%** (`213/229`), extra top-2 **+0.9%** (`2`), extra top-3/4 **+0.0%** (`0`)
+  - `code1`: top-1 **87.0%** (`194/223`), extra top-2 **+1.8%** (`4`), extra top-3/4 **+2.7%** (`6`)
+  - Extra top-2 hits cannot amortize additional verify rows and recurrent GDN state branching.
