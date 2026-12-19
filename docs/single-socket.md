@@ -1,7 +1,13 @@
-# Three V100s on one socket
+# RM400 single-socket measurements
 
-What the exchanges between the cards measured on a one-socket box, against the two-socket box the engine was tuned on
-(GPU 0 there on the other socket from 1 and 2). Measured 2026-11-17 at `980873394a53` plus this branch's `FNX_RING3`.
+The December startup probe measured **10.2–10.3 GB/s** across all six directed
+GPU pairs with 512 KiB stores. See [current hardware](../README.md#hardware)
+and [API results](benchmarks.md). The following experiments used an earlier
+RM400 build and driver.
+
+## November 2026 experiments
+
+These RM400 tests ran 2026-11-17 at `980873394a53` plus this branch's `FNX_RING3`.
 
 ## The box
 
@@ -13,8 +19,7 @@ default and `FNX_RING3=1` ran twice each and their passes agreed within 0.5%, th
 
 ## The links
 
-- Kernel stores between the cards (the engine's start-up probe): 9.7–10.0 GB/s for every directed pair, against the
-  two-socket box's 5.4–7.7.
+- Kernel stores between the cards (the engine's start-up probe): 9.7–10.0 GB/s for every directed pair.
 - The ring's pattern, every card storing into the next (`tools/p2p_store_bench BYTES 40 8`): 2.66 GB/s a card at
   41 KB (a 6-row hop), 5.50 at 124 KB, 8.48 at 393 KB, 9.87 at 1 MB. Decode's hops are mostly latency.
 - One card storing into both others at once (`tools/p2p_two`): 102 KB to each took 62 us one after the other and
@@ -70,7 +75,4 @@ Six lanes (`bdecode 6 512`): 313.4 tok/s overall at the default `FNX_BATCH_HORIZ
 306.9 at 8, 304.7 at 16; lookup-only batch drafts 313.6. Each V100's power limit is already its maximum, 250 W.
 
 So on one socket the defaults stand: the ring, two values a word, copy engines one way for prompts, prod's drafts and
-batch plan. On the reference
-suite (`docs/benchmarks.md`'s scripts) the box measured level with the two-socket one to 12% ahead (six lanes level,
-code edit 2–6%, cold reads 4–6%, a warm turn's first token 12%), from the faster links inside each round; the cards'
-own kernels are the rest.
+batch plan.

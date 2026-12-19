@@ -3,7 +3,7 @@
 Clean rebase of the five exact-arithmetic decode optimizations directly onto the
 production SM70 patch against upstream `980873394a532ca0f187aae034ed4819bb205921`
 (touching only `dense.cuh`, `hc.cuh`, `moe.cuh`, and `kernels.cu`; `prefill.cu`
-unmodified), validated on a single-socket EPYC 7443 + 3 × Tesla V100 PCIe 32 GB
+unmodified), measured on a single-socket EPYC 7443 + 3 × Tesla V100 PCIe 32 GB
 at 1,080 MHz HBM2 (`NDIV 80`) with Huihui Qwen3.8-Flash-Next `UD-Q4_K_XL-V2`.
 
 ## Enabled decode flags
@@ -26,7 +26,8 @@ at 1,080 MHz HBM2 (`NDIV 80`) with Huihui Qwen3.8-Flash-Next `UD-Q4_K_XL-V2`.
 | **Minimal 5-change @ 1,080 MHz HBM2** | **203.0 tok/s** | **171.7 tok/s** | **187.1 tok/s** | **3,162.7 / 4,160.9 tok/s** |
 
 - **Output parity:** 6/6 warm-up and measured SHA-256 hashes byte-for-byte
-  identical to stock 877 MHz and 1,053 MHz.
+  identical to the [preceding 1,080 MHz build](../../docs/previous-1080-hot.json).
+  See [verification limits](../../docs/verification.md) for the repeated comparison.
 - **CUPTI `T=5` profile @ 1,080 MHz:** `13.202 ms` untraced (`13.984 ms` traced;
   `k_hc` `2.790 ms`, `k_moe_gu_q4k` `2.023 ms`, `k_q8s*` `2.496 ms`,
   `k_moe_down` `1.560 ms`, `k_ring` `1.349 ms`, `k_router_route` `1.267 ms`).

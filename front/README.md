@@ -4,15 +4,12 @@ The HTTP side of sFNX: OpenAI chat completions and responses, Anthropic messages
 formats, pictures (through `bin/sfnx-vision`), the conversation cache's keep points, and the web app (Chat, Monitor,
 About). It turns requests into token ids for `bin/sfnx` over its line protocol and streams the text back.
 
-```bash
-cd ~/src/sfnx
-.venv/bin/python -m front.server --engine sfnx --config serve/sfnx.json      # what serve/run.sh and sfnx.service run
-.venv/bin/python -m pytest -q front/                                          # 591 passed, 3 skipped (~4 min; no GPU)
-```
+RM400 runs `front.server` on port 8080 with the [RM400 profile](../docs/config.md).
+The service permits loopback and the configured gateway only. The web UI is
+available at `http://127.0.0.1:8080/` from the host. API clients use authentication.
 
-The venv (`.venv`, Python 3.14) comes from `pyproject.toml` at the checkout's root, pinned to what prod runs:
-`python3.14 -m venv .venv && .venv/bin/pip install '.[test]'` (or `uv venv -p 3.14 .venv && uv pip install -p .venv -r
-pyproject.toml --extra test`). Add the `tools` extra (`numpy`, `pyyaml`) for the scripts in `ref/` and `tools/`.
+For front-end tests with the test dependencies installed, run
+`.venv/bin/python -m pytest -q front/` from the project root.
 
 ## Where it came from
 
@@ -22,7 +19,7 @@ the Monitor tab's per-slot strip from that tree's working copy. Changes since: t
 the engine choice is `--engine sfnx`, the web app has sFNX's name, logo and colours, and logs say `[sfnx]`. On
 2026-10-26 everything this box does not use went: other platforms and engines, Strata's engine flags and tunings,
 image generation, MCP, Prometheus, load/unload, aliases, CORS, the settings view, queue bounds and the opt-in reply
-heuristics. The config's keys and the front end's `STRATA_*` environment variables are listed in
+heuristics. The deployed settings are in
 [docs/config.md](../docs/config.md).
 
 `vendor/` holds the one Strata module the server still imports: `strata_tokenizer.py` (the tokenizer and its prompt
