@@ -1,12 +1,15 @@
 # Security
 
+RM400 requires API authentication and restricts port 8080 to loopback and the gateway.
+The following describes the generic installer and application options.
+
 sFNX is made for a trusted network: one operator, their own GGUFs, configs and prompts, and clients they trust. Know
 what that means before you expose it.
 
 - **The installed service listens on every interface.** The unit `make install` writes runs the front end with
   `--host 0.0.0.0 --port 8080`, and `--host` overrides the config's `host`. Run by hand without `--host`, the front end
   takes the config's `host`, else 127.0.0.1. Edit the unit (`serve/sfnx.service.in`) to listen on one address.
-- **Authentication is optional.** With `api_key` (or `STRATA_API_KEY`) every request needs a key. Without one, anyone
+- **Authentication is optional.** With `api_key` (or `STRATA_API_KEY`) protected requests need a key. Without one, anyone
   who can reach the port can use the model. The only checks then are against web pages, not against clients:
   - **Host** (DNS rebinding): a request passes when its Host header is an IP address, `localhost` or a `*.localhost`
     name, a name in `allowed_hosts` (or `STRATA_ALLOWED_HOSTS`; `"*"` passes every name), or missing; and, listening

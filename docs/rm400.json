@@ -1,0 +1,65 @@
+{
+  "exe": "bin/sfnx",
+  "args": [
+    "--native",
+    "models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+    "--mtp",
+    "data/mtp-rt",
+    "--draft-vocab",
+    "data/draft_vocab_en.bin",
+    "--max-context",
+    "262144",
+    "--spec",
+    "6",
+    "--lookup",
+    "15",
+    "--conversation-cache-mib",
+    "131072",
+    "--batch",
+    "6",
+    "--vision"
+  ],
+  "cwd": ".",
+  "env": {
+    "FNX_NGRAM": "ram",
+    "FNX_MTP_EXPERTS": "q4_0",
+    "FNX_PF_ROWS": "4096",
+    "FNX_RM400_COMPACT_SNAPSHOTS": "1",
+    "FNX_RM400_Q4K_SHORT_GROUPS": "1",
+    "FNX_RM400_PF_HOST_PARALLEL": "1",
+    "FNX_RM400_CACHE_ALL_HIT": "1",
+    "FNX_RM400_HC_STRIPED_REDUCE": "1",
+    "FNX_RM400_Q5_DOWN_UNPACK_ONCE": "1",
+    "FNX_RM400_Q8S_AB_TILE2": "1",
+    "FNX_RM400_Q5_DOWN_FIXED_SHAPE": "1",
+    "FNX_EXPERT_PROFILE": "/srv/sfnx/data/expert-routes.bin"
+  },
+  "tokenizer": "data/tokenizer",
+  "model_name": "qwen3.8-flash-next-huihui-v2-ud-q4-k-xl-v2",
+  "log": "/var/log/sfnx/engine.log",
+  "lib_dirs": [
+    "/usr/local/cuda-12.9/bin",
+    "/usr/local/cuda-12.9/lib64"
+  ],
+  "port": 8080,
+  "gpu": [
+    0,
+    1,
+    2
+  ],
+  "sampling": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "presence_penalty": 1.0
+  },
+  "reasoning_close_retry": true,
+  "vision": {
+    "exe": "bin/sfnx-vision",
+    "cpu_exe": "bin/sfnx-vision",
+    "mmproj": "models/mmproj-F16.gguf",
+    "model": "models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+    "gpu": true,
+    "max_tokens": 1024,
+    "cuda_device": 2
+  }
+}
